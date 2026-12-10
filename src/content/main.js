@@ -1,0 +1,536 @@
+// Focus — MAIN-world patch module.
+// Runs at document_start in every frame, before any page script. Installs all
+// patches immediately in pass-through mode; they only start spoofing once the
+// ISOLATED-world bridge says this tab is enabled.
+(() => {
+  'use strict';
+
+  // ---- Natives captured before any page script can touch them -------------
+  const top = window;
+  const R = Reflect;
+  const ObjectDefineProperty = Object.defineProperty;
+  const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const WeakMapCtor = WeakMap;
+  const WeakSetCtor = WeakSet;
+  const wmGet = WeakMap.prototype.get;
+  const wmHas = WeakMap.prototype.has;
+  const wmSet = WeakMap.prototype.set;
+  const wsHas = WeakSet.prototype.has;
+  const wsAdd = WeakSet.prototype.add;
+  const strSplit = String.prototype.split;
+  const strIncludes = String.prototype.includes;
+  const arrFilter = Array.prototype.filter;
+  const arrJoin = Array.prototype.join;
+  const arrPush = Array.prototype.push;
+  const MapCtor = Map;
+  const mapSet = Map.prototype.set;
+  const mapDelete = Map.prototype.delete;
+  const mapForEach = Map.prototype.forEach;
+  const mapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+  const WorkerCtor = typeof Worker === 'function' ? Worker : null;
+  const BlobCtor = Blob;
+  const createObjectURL = URL.createObjectURL;
+  const revokeObjectURL = URL.revokeObjectURL;
+  const workerPostMessage = WorkerCtor ? Worker.prototype.postMessage : null;
+  const mathRandom = Math.random;
+  const numToString = Number.prototype.toString;
+  const perfNow = Performance.prototype.now;
+  const topPerformance = top.performance;
+  const topSetTimeout = top.setTimeout;
+  const topClearTimeout = top.clearTimeout;
+
+  const fakes = new WeakMapCtor(); // fake function -> native-looking source
+  const patchedRealms = new WeakSetCtor();
+  const realms = []; // per-realm state for the rAF ticker
+  let enabled = false;
+
+  // Our own script URL prefix, so we can scrub our frames from error stacks.
+  let ownOrigin = '';
+  try {
+    throw new Error();
+  } catch (e) {
+    const m = /(?:chrome|moz|safari-web)-extension:\/\/[^/\s)]+/.exec(String(e.stack));
+    if (m) ownOrigin = m[0];
+  }
+
+  const scrub = (err) => {
+    if (!ownOrigin || err === null || (typeof err !== 'object' && typeof err !== 'function')) return err;
+    try {
+      const stack = err.stack;
+      if (typeof stack === 'string' && R.apply(strIncludes, stack, [ownOrigin])) {
+        const lines = R.apply(strSplit, stack, ['\n']);
+        const kept = R.apply(arrFilter, lines, [(l) => !R.apply(strIncludes, l, [ownOrigin])]);
+        err.stack = R.apply(arrJoin, kept, ['\n']);
+      }
+    } catch (_) { /* stack not writable — leave it */ }
+    return err;
+  };
+
+  const markNative = (fn, name) => {
+    R.apply(wmSet, fakes, [fn, `function ${name}() { [native code] }`]);
+    return fn;
+  };
+
+  // Build a native-looking method: correct name/length, non-constructible,
+  // registered for toString spoofing, our frames scrubbed from thrown errors.
+  const makeMethod = (name, length, impl) => {
+    const fn = {
+      [name](...args) {
+        try {
+          return impl(this, args);
+        } catch (e) {
+          throw scrub(e);
+        }
+      },
+    }[name];
+    ObjectDefineProperty(fn, 'length', { value: length, writable: false, enumerable: false, configurable: true });
+    return markNative(fn, name);
+  };
+
+  const makeGetter = (prop, impl) => {
+    const getter = ObjectGetOwnPropertyDescriptor({
+      get [prop]() {
+        try {
+          return impl(this);
+        } catch (e) {
+          throw scrub(e);
+        }
+      },
+    }, prop).get;
+    return markNative(getter, `get ${prop}`);
+  };
+
+  const makeSetter = (prop, impl) => {
+    const setter = ObjectGetOwnPropertyDescriptor({
+      set [prop](v) {
+        try {
+          impl(this, v);
+        } catch (e) {
+          throw scrub(e);
+        }
+      },
+    }, prop).set;
+    return markNative(setter, `set ${prop}`);
+  };
+
+  // ---- Events we hide from the page ---------------------------------------
+  const VISIBILITY_EVENTS = ['visibilitychange', 'webkitvisibilitychange', 'mozvisibilitychange'];
+  const LIFECYCLE_EVENTS = ['freeze', 'resume'];
+  const FOCUS_EVENTS = ['blur', 'focus', 'focusin', 'focusout'];
+  const POINTER_EVENTS = [
+    'mouseleave', 'mouseout', 'mouseenter', 'mouseover',
+    'pointerleave', 'pointerout', 'pointerenter', 'pointerover',
+  ];
+
+  // ---- Per-realm patching ---------------------------------------------------
+  const patchRealm = (win) => {
+    let D;
+    try {
+      // Throws for cross-origin realms; those get their own content script.
+      D = win.Document;
+      if (!D || R.apply(wsHas, patchedRealms, [win])) return;
+    } catch (_) {
+      return;
+    }
+    R.apply(wsAdd, patchedRealms, [win]);
+
+    const FP = win.Function.prototype;
+    const DP = D.prototype;
+    const EP = win.Event.prototype;
+    const nativeToString = FP.toString;
+    const addEventListener = win.EventTarget.prototype.addEventListener;
+    const stopImmediatePropagation = EP.stopImmediatePropagation;
+    const typeGet = ObjectGetOwnPropertyDescriptor(EP, 'type').get;
+    const targetGet = ObjectGetOwnPropertyDescriptor(EP, 'target').get;
+    const relatedTargetGet = ObjectGetOwnPropertyDescriptor(win.MouseEvent.prototype, 'relatedTarget').get;
+    const focusRelatedTargetGet = ObjectGetOwnPropertyDescriptor(win.FocusEvent.prototype, 'relatedTarget').get;
+    const pointerTypeGet = win.PointerEvent
+      ? ObjectGetOwnPropertyDescriptor(win.PointerEvent.prototype, 'pointerType').get
+      : null;
+    const PointerEventCtor = win.PointerEvent;
+    const MouseEventCtor = win.MouseEvent;
+    const FocusEventCtor = win.FocusEvent;
+    const docGet = ObjectGetOwnPropertyDescriptor(win.Window.prototype, 'document')?.get ||
+      ObjectGetOwnPropertyDescriptor(win, 'document').get;
+    const doc = R.apply(docGet, win, []);
+
+    // -- Function.prototype.toString -----------------------------------------
+    // Must be a real function named `toString` (not a Proxy) so that
+    // otherRealm.Function.prototype.toString.call(ours) still mentions it.
+    const fakeToString = {
+      toString() {
+        if (R.apply(wmHas, fakes, [this])) return R.apply(wmGet, fakes, [this]);
+        try {
+          return R.apply(nativeToString, this, []);
+        } catch (e) {
+          throw scrub(e);
+        }
+      },
+    }.toString;
+    markNative(fakeToString, 'toString');
+    const tsDesc = ObjectGetOwnPropertyDescriptor(FP, 'toString');
+    ObjectDefineProperty(FP, 'toString', { ...tsDesc, value: fakeToString });
+
+    // -- Document visibility / focus getters ---------------------------------
+    const nativeHiddenGet = ObjectGetOwnPropertyDescriptor(DP, 'hidden')?.get;
+    const isReallyHidden = () => (nativeHiddenGet ? R.apply(nativeHiddenGet, doc, []) : false);
+
+    const overrideGetter = (proto, prop, spoofValue) => {
+      const desc = ObjectGetOwnPropertyDescriptor(proto, prop);
+      if (!desc || !desc.get) return;
+      const nativeGet = desc.get;
+      ObjectDefineProperty(proto, prop, {
+        ...desc,
+        get: makeGetter(prop, (self) => {
+          const real = R.apply(nativeGet, self, []); // keeps "Illegal invocation" semantics
+          return enabled ? spoofValue : real;
+        }),
+      });
+    };
+    overrideGetter(DP, 'hidden', false);
+    overrideGetter(DP, 'visibilityState', 'visible');
+    overrideGetter(DP, 'webkitHidden', false);
+    overrideGetter(DP, 'webkitVisibilityState', 'visible');
+    overrideGetter(DP, 'mozHidden', false);
+    overrideGetter(DP, 'mozVisibilityState', 'visible');
+    overrideGetter(DP, 'wasDiscarded', false);
+
+    const hasFocusDesc = ObjectGetOwnPropertyDescriptor(DP, 'hasFocus');
+    const nativeHasFocus = hasFocusDesc.value;
+    ObjectDefineProperty(DP, 'hasFocus', {
+      ...hasFocusDesc,
+      value: makeMethod('hasFocus', 0, (self, args) => {
+        const real = R.apply(nativeHasFocus, self, args);
+        return enabled ? true : real;
+      }),
+    });
+
+    // -- Event suppression ----------------------------------------------------
+    // Capture listeners on window registered before any page script run first
+    // for every event in the frame, so stopImmediatePropagation hides it from
+    // addEventListener listeners and on* handlers alike.
+    let windowBlurred = false; // true between a swallowed window blur and focus
+    let restoring = false; // set briefly after a swallowed window focus
+    let restoreTimer = 0;
+
+    // `isTrusted` is [LegacyUnforgeable]: an own, non-configurable property on
+    // every event instance, so reading it directly can't be spoofed by the page.
+    const swallow = (e) => {
+      R.apply(stopImmediatePropagation, e, []);
+    };
+    const listenAll = (types, fn) => {
+      for (let i = 0; i < types.length; i++) R.apply(addEventListener, win, [types[i], fn, true]);
+    };
+
+    const onVisibility = (e) => {
+      if (!e.isTrusted) return;
+      kickTicker();
+      if (enabled) swallow(e);
+    };
+    listenAll(VISIBILITY_EVENTS, onVisibility);
+
+    const onLifecycle = (e) => {
+      if (enabled && e.isTrusted) swallow(e);
+    };
+    listenAll(LIFECYCLE_EVENTS, onLifecycle);
+
+    const onFocus = (e) => {
+      if (!e.isTrusted) return;
+      const type = R.apply(typeGet, e, []);
+      const target = R.apply(targetGet, e, []);
+      const isWindowLevel = target === win || target === doc;
+      let related = null;
+      try {
+        if (e instanceof FocusEventCtor) related = R.apply(focusRelatedTargetGet, e, []);
+      } catch (_) { /* ignore */ }
+
+      if (type === 'blur' && isWindowLevel) {
+        windowBlurred = true;
+        if (enabled) swallow(e);
+        return;
+      }
+      if (type === 'focus' && isWindowLevel) {
+        windowBlurred = false;
+        restoring = true;
+        R.apply(topClearTimeout, top, [restoreTimer]);
+        restoreTimer = R.apply(topSetTimeout, top, [() => { restoring = false; }, 0]);
+        if (enabled) swallow(e);
+        return;
+      }
+      if (!enabled || related !== null) return;
+      // Element-level blur/focusout caused by the window losing system focus:
+      // the document no longer has focus at the moment they fire.
+      if (type === 'blur' || type === 'focusout') {
+        if (windowBlurred || !R.apply(nativeHasFocus, doc, [])) swallow(e);
+        return;
+      }
+      // Element-level focus/focusin restored when the window regains focus.
+      if (type === 'focus' || type === 'focusin') {
+        if (restoring || windowBlurred) swallow(e);
+      }
+    };
+    listenAll(FOCUS_EVENTS, onFocus);
+
+    // Pointer leaving/entering the viewport (relatedTarget === null). Pointer
+    // events from touch/pen are left alone since they always end this way.
+    const onPointer = (e) => {
+      if (!enabled || !e.isTrusted) return;
+      if (PointerEventCtor && e instanceof PointerEventCtor && R.apply(pointerTypeGet, e, []) !== 'mouse') return;
+      if (!(e instanceof MouseEventCtor)) return;
+      if (R.apply(relatedTargetGet, e, []) === null) swallow(e);
+    };
+    listenAll(POINTER_EVENTS, onPointer);
+
+    // -- requestAnimationFrame shim -------------------------------------------
+    // Browsers stop rAF in hidden tabs. While enabled and really hidden we
+    // drive queued callbacks from an unthrottled tick source instead.
+    const nativeRAF = win.requestAnimationFrame;
+    const nativeCAF = win.cancelAnimationFrame;
+    if (typeof nativeRAF === 'function' && typeof nativeCAF === 'function') {
+      const realm = {
+        queue: new MapCtor(),
+        nextId: 0,
+        nativeScheduled: false,
+        isReallyHidden,
+        flush: null,
+      };
+      const flush = (ts) => {
+        if (R.apply(mapSizeGet, realm.queue, []) === 0) return;
+        const batch = realm.queue;
+        realm.queue = new MapCtor();
+        R.apply(mapForEach, batch, [(cb) => {
+          try {
+            R.apply(cb, win, [ts]);
+          } catch (err) {
+            // Report like the browser would, without breaking the batch.
+            R.apply(topSetTimeout, top, [() => { throw err; }, 0]);
+          }
+        }]);
+      };
+      realm.flush = flush;
+      const onNativeFrame = (ts) => {
+        realm.nativeScheduled = false;
+        flush(ts);
+      };
+      const scheduleNative = () => {
+        if (realm.nativeScheduled) return;
+        realm.nativeScheduled = true;
+        R.apply(nativeRAF, win, [onNativeFrame]);
+      };
+      realm.scheduleNative = scheduleNative;
+
+      const rafDesc = ObjectGetOwnPropertyDescriptor(win, 'requestAnimationFrame');
+      const cafDesc = ObjectGetOwnPropertyDescriptor(win, 'cancelAnimationFrame');
+      if (rafDesc && cafDesc) {
+        ObjectDefineProperty(win, 'requestAnimationFrame', {
+          ...rafDesc,
+          value: makeMethod('requestAnimationFrame', 1, (self, args) => {
+            const cb = args[0];
+            if (typeof cb !== 'function') {
+              // Let the native throw its own TypeError.
+              return R.apply(nativeRAF, win, args);
+            }
+            const id = ++realm.nextId;
+            R.apply(mapSet, realm.queue, [id, cb]);
+            scheduleNative();
+            kickTicker();
+            return id;
+          }),
+        });
+        ObjectDefineProperty(win, 'cancelAnimationFrame', {
+          ...cafDesc,
+          value: makeMethod('cancelAnimationFrame', 1, (self, args) => {
+            if (args.length < 1) return R.apply(nativeCAF, win, args);
+            R.apply(mapDelete, realm.queue, [+args[0]]);
+            return undefined;
+          }),
+        });
+        R.apply(arrPush, realms, [realm]);
+      }
+    }
+
+    // -- Child realms (same-origin iframes) -----------------------------------
+    // Pages can create an iframe and read its document synchronously, before
+    // any content script runs in it. Patch child realms right after every DOM
+    // insertion path.
+    const lengthGet = ObjectGetOwnPropertyDescriptor(win, 'length')?.get;
+    const patchChildren = () => {
+      let n = 0;
+      try {
+        n = lengthGet ? R.apply(lengthGet, win, []) : 0;
+      } catch (_) {
+        return;
+      }
+      for (let i = 0; i < n; i++) {
+        try {
+          patchRealm(win[i]);
+        } catch (_) { /* cross-origin */ }
+      }
+    };
+
+    const wrapInsertion = (proto, name) => {
+      const desc = proto && ObjectGetOwnPropertyDescriptor(proto, name);
+      if (!desc || typeof desc.value !== 'function') return;
+      const nativeFn = desc.value;
+      ObjectDefineProperty(proto, name, {
+        ...desc,
+        value: makeMethod(name, nativeFn.length, (self, args) => {
+          const result = R.apply(nativeFn, self, args);
+          patchChildren();
+          return result;
+        }),
+      });
+    };
+    const wrapSetter = (proto, prop) => {
+      const desc = proto && ObjectGetOwnPropertyDescriptor(proto, prop);
+      if (!desc || !desc.set) return;
+      const nativeSet = desc.set;
+      ObjectDefineProperty(proto, prop, {
+        ...desc,
+        set: makeSetter(prop, (self, v) => {
+          R.apply(nativeSet, self, [v]);
+          patchChildren();
+        }),
+      });
+    };
+
+    const NodeP = win.Node.prototype;
+    const ElP = win.Element.prototype;
+    const CDP = win.CharacterData && win.CharacterData.prototype;
+    const DFP = win.DocumentFragment && win.DocumentFragment.prototype;
+    const wrapAll = (proto, names) => {
+      for (let i = 0; i < names.length; i++) wrapInsertion(proto, names[i]);
+    };
+    wrapAll(NodeP, ['appendChild', 'insertBefore', 'replaceChild']);
+    wrapAll(ElP, ['append', 'prepend', 'replaceChildren', 'before', 'after', 'replaceWith',
+      'insertAdjacentElement', 'insertAdjacentHTML', 'setHTMLUnsafe']);
+    wrapAll(DP, ['append', 'prepend', 'replaceChildren', 'write', 'writeln']);
+    wrapAll(DFP, ['append', 'prepend', 'replaceChildren']);
+    wrapAll(CDP, ['before', 'after', 'replaceWith']);
+    wrapSetter(ElP, 'innerHTML');
+    wrapSetter(ElP, 'outerHTML');
+    if (win.ShadowRoot) wrapSetter(win.ShadowRoot.prototype, 'innerHTML');
+    if (win.Range) wrapInsertion(win.Range.prototype, 'insertNode');
+
+    // Realms that already exist (e.g. frames created before us) also get patched.
+    patchChildren();
+  };
+
+  // ---- Unthrottled tick source for the rAF shim -----------------------------
+  // Dedicated-worker timers aren't subject to background-tab throttling, so a
+  // tiny blob worker gives ~60 Hz ticks. Falls back to setTimeout if the page
+  // CSP blocks blob workers.
+  let worker = null;
+  let workerFailed = false;
+  let tickerRunning = false;
+  let fallbackTimer = 0;
+
+  const anyRealmNeedsTicks = () => {
+    if (!enabled) return false;
+    for (let i = 0; i < realms.length; i++) {
+      const r = realms[i];
+      if (R.apply(mapSizeGet, r.queue, []) > 0 && r.isReallyHidden()) return true;
+    }
+    return false;
+  };
+
+  const onTick = () => {
+    if (!anyRealmNeedsTicks()) {
+      stopTicker();
+      return;
+    }
+    const ts = R.apply(perfNow, topPerformance, []);
+    for (let i = 0; i < realms.length; i++) {
+      const r = realms[i];
+      if (R.apply(mapSizeGet, r.queue, []) > 0 && r.isReallyHidden()) r.flush(ts);
+    }
+  };
+
+  const fallbackLoop = () => {
+    fallbackTimer = R.apply(topSetTimeout, top, [() => {
+      if (!tickerRunning) return;
+      onTick();
+      if (tickerRunning) fallbackLoop();
+    }, 16]);
+  };
+
+  const startWorker = () => {
+    if (worker || workerFailed) return !!worker;
+    if (!WorkerCtor) {
+      workerFailed = true;
+      return false;
+    }
+    try {
+      const src = 'let t=0;onmessage=e=>{clearInterval(t);t=0;if(e.data)t=setInterval(()=>postMessage(0),16)}';
+      const url = R.apply(createObjectURL, URL, [new BlobCtor([src], { type: 'text/javascript' })]);
+      worker = new WorkerCtor(url);
+      R.apply(revokeObjectURL, URL, [url]);
+      worker.onmessage = onTick;
+      worker.onerror = () => {
+        workerFailed = true;
+        worker = null;
+        if (tickerRunning) fallbackLoop();
+      };
+      return true;
+    } catch (_) {
+      workerFailed = true;
+      worker = null;
+      return false;
+    }
+  };
+
+  const stopTicker = () => {
+    if (!tickerRunning) return;
+    tickerRunning = false;
+    if (worker) R.apply(workerPostMessage, worker, [0]);
+    R.apply(topClearTimeout, top, [fallbackTimer]);
+  };
+
+  // Called whenever something may need ticks (rAF while hidden, visibility
+  // change). Checks lazily so it's cheap on visible pages.
+  function kickTicker() {
+    if (tickerRunning || !anyRealmNeedsTicks()) return;
+    tickerRunning = true;
+    if (startWorker()) R.apply(workerPostMessage, worker, [1]);
+    else fallbackLoop();
+  }
+
+  // ---- Bridge handshake -----------------------------------------------------
+  // Both content scripts run at document_start before page scripts, in either
+  // order. Each announces itself; whoever runs second completes the handshake,
+  // after which all messages use a random event name the page can't guess.
+  const docRef = document;
+  const addEL = EventTarget.prototype.addEventListener;
+  const removeEL = EventTarget.prototype.removeEventListener;
+  const dispatch = EventTarget.prototype.dispatchEvent;
+  const CustomEventCtor = CustomEvent;
+  const detailGet = ObjectGetOwnPropertyDescriptor(CustomEvent.prototype, 'detail').get;
+
+  let nonce = 'focus-';
+  for (let i = 0; i < 4; i++) {
+    nonce += R.apply(numToString, (mathRandom() * 2 ** 52) >>> 0, [36]);
+  }
+
+  const onState = (e) => {
+    const d = R.apply(detailGet, e, []);
+    if (d === 'on') enabled = true;
+    else if (d === 'off') {
+      enabled = false;
+      stopTicker();
+    }
+    if (enabled) kickTicker();
+  };
+  R.apply(addEL, docRef, [nonce, onState, true]);
+
+  const announce = () => {
+    R.apply(dispatch, docRef, [new CustomEventCtor('focus-ext:main-ready', { detail: nonce })]);
+  };
+  const onBridgeReady = () => {
+    R.apply(removeEL, docRef, ['focus-ext:bridge-ready', onBridgeReady, true]);
+    announce();
+  };
+  R.apply(addEL, docRef, ['focus-ext:bridge-ready', onBridgeReady, true]);
+
+  patchRealm(top);
+  announce();
+})();

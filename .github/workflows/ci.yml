@@ -1,0 +1,22 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - name: Install Chrome for Testing
+        run: npx puppeteer browsers install chrome
+      - name: Install Firefox
+        run: echo "FIREFOX_BIN=$(npx @puppeteer/browsers install firefox@stable --path ~/.cache/ff | awk '{print $2}')" >> "$GITHUB_ENV"
+      - name: End-to-end tests (headful under Xvfb)
+        run: xvfb-run --auto-servernum npm test

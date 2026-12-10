@@ -1,0 +1,117 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Focus detector fixture</title>
+<script>
+// Replicates the tamper checks from webbrowsertools.com/test-always-active
+// plus a few stricter ones. Results: window.runDetector() -> array of codes.
+window.runDetector = function (expectSpoof) {
+  const codes = [];
+  const native = (fn) => typeof fn === 'function' && Function.prototype.toString.call(fn).includes('[native code]');
+  const sandbox = document.createElement('iframe');
+  sandbox.src = 'javascript:';
+  sandbox.style.display = 'none';
+  sandbox.setAttribute('sandbox', 'allow-same-origin');
+  document.documentElement.appendChild(sandbox);
+  try {
+    // 50.2: child realm must agree with the top realm.
+    if (sandbox.contentWindow.document.hidden !== document.hidden) codes.push('50.2');
+    // A child frame never has focus natively, so this only holds when spoofing.
+    if (expectSpoof && sandbox.contentWindow.document.hasFocus() !== true) codes.push('50.hasFocus');
+    if (sandbox.contentWindow.document.visibilityState !== document.visibilityState) codes.push('50.visibilityState');
+    // 30.x: no own props on the instance, native-looking prototype members.
+    ['hidden', 'hasFocus', 'visibilityState'].forEach((k, i) => {
+      if (Object.getOwnPropertyDescriptor(document, k) !== undefined) codes.push('30.1.' + k);
+      const d = Object.getOwnPropertyDescriptor(Document.prototype, k);
+      if (d && d.get && d.get.toString().indexOf('[native code]') === -1) codes.push('30.3.' + k);
+      if (d && d.value && d.value.toString().indexOf('[native code]') === -1) codes.push('30.4.' + k);
+      if (d && d.get && d.get.name !== 'get ' + k) codes.push('name.' + k);
+      if (d && d.get && 'prototype' in d.get) codes.push('prototype.' + k);
+      if (d && (d.enumerable !== true || d.configurable !== true)) codes.push('flags.' + k);
+    });
+    // 42.2: cross-realm toString of toString must mention toString.
+    if (sandbox.contentWindow.Function.toString.apply(Function.toString).indexOf('toString') === -1) codes.push('42.2');
+    // 42.3: native error shape from toString with no receiver.
+    try {
+      Object.getOwnPropertyDescriptor(Function.prototype, 'toString').value();
+    } catch (e) {
+      const c1 = !e.stack || e.stack.indexOf('at Object.toString') === -1;
+      const c2 = !e.message || e.message.indexOf('Function.prototype.toString') === -1;
+      if (c1 || c2) codes.push('42.3');
+      if (/(chrome|moz)-extension:/.test(String(e.stack))) codes.push('stack.leak');
+    }
+    // Extra: everything we touch must look native, including in the child realm.
+    const fns = {
+      hasFocus: Document.prototype.hasFocus,
+      toString: Function.prototype.toString,
+      rAF: window.requestAnimationFrame,
+      cAF: window.cancelAnimationFrame,
+      appendChild: Node.prototype.appendChild,
+      append: Element.prototype.append,
+      innerHTMLset: Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML').set,
+      childHasFocus: sandbox.contentWindow.Document.prototype.hasFocus,
+      childToString: sandbox.contentWindow.Function.prototype.toString,
+    };
+    for (const [k, fn] of Object.entries(fns)) if (!native(fn)) codes.push('native.' + k);
+    if (Node.prototype.appendChild.length !== 1) codes.push('length.appendChild');
+    if (Node.prototype.insertBefore.length !== 2) codes.push('length.insertBefore');
+    try { new Document.prototype.hasFocus(); codes.push('constructible.hasFocus'); } catch (e) {}
+    try {
+      Object.getOwnPropertyDescriptor(Document.prototype, 'hidden').get.call({});
+      codes.push('illegal.hidden');
+    } catch (e) {
+      if (/(chrome|moz)-extension:/.test(String(e.stack))) codes.push('stack.leak.hidden');
+    }
+    if (Object.getOwnPropertyNames(window).some((n) => /focus-ext|^focus-/.test(n))) codes.push('global.leak');
+    // innerHTML-created iframe realm must be patched too.
+    const holder = document.createElement('div');
+    document.body.appendChild(holder);
+    holder.innerHTML = '<iframe></iframe>';
+    const w2 = holder.firstChild.contentWindow;
+    if (w2.document.hidden !== document.hidden || (expectSpoof && w2.document.hasFocus() !== true)) codes.push('innerHTML.iframe');
+    holder.remove();
+  } finally {
+    sandbox.remove();
+  }
+  return codes;
+};
+
+// Event counters, registered as early as a page could.
+window.counts = {};
+const bump = (k) => { window.counts[k] = (window.counts[k] || 0) + 1; };
+['visibilitychange', 'webkitvisibilitychange', 'mozvisibilitychange', 'freeze', 'resume'].forEach((t) => {
+  document.addEventListener(t, () => bump(t));
+  window.addEventListener(t, () => bump('window.' + t), true);
+});
+['blur', 'focus'].forEach((t) => window.addEventListener(t, (e) => bump(e.target === window ? 'window.' + t : 'element.' + t), true));
+['focusin', 'focusout', 'mouseleave', 'mouseenter'].forEach((t) => document.addEventListener(t, (e) => {
+  if (!t.startsWith('mouse') || e.target.contains(document.body)) bump(t);
+}));
+window.onblur = () => bump('onblur');
+window.onfocus = () => bump('onfocus');
+document.onvisibilitychange = () => bump('onvisibilitychange');
+
+// rAF cadence (ms between frames), like the test page.
+window.frames_ = [];
+(function loop() {
+  window.frames_.push(Date.now());
+  if (window.frames_.length > 100) window.frames_.shift();
+  requestAnimationFrame(loop);
+})();
+window.rafMs = () => {
+  const f = window.frames_;
+  return f.length < 2 ? Infinity : (f[f.length - 1] - f[0]) / (f.length - 1);
+};
+window.probe = () => ({
+  hidden: document.hidden,
+  visibilityState: document.visibilityState,
+  hasFocus: document.hasFocus(),
+});
+</script>
+</head>
+<body>
+<input id="field" autofocus>
+<p>Focus extension test fixture.</p>
+</body>
+</html>
