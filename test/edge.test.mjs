@@ -133,6 +133,35 @@ for (const [name, driver] of Object.entries(drivers)) {
       await page.close();
     });
 
+    test('an iframe keeps working when the frame that made it is gone', async () => {
+      const page = await openPage();
+      await page.evaluate(async () => {
+        // Frame 0 builds a box in the page, as a widget loader does.
+        const w = frames[0];
+        const box = w.document.createElement('div');
+        document.body.append(box);
+        const f = w.document.createElement('iframe');
+        f.src = '/edge.html';
+        const loaded = new Promise((resolve) => { f.onload = resolve; });
+        box.append(f);
+        const get = (p) => Object.getOwnPropertyDescriptor(w.HTMLIFrameElement.prototype, p).get.call(f);
+        window.made = get('contentWindow');
+        void get('contentDocument');
+        await loaded;
+        document.querySelector('#own').remove();
+      });
+      const off = await page.evaluate(() => fps(made));
+      assert.ok(off > 20, `${off} fps with Focus off`);
+      await driver.setEnabled(page, true);
+      await hide();
+      assert.equal(await page.evaluate(() => looksActive(made)), true);
+      const on = await page.evaluate(() => fps(made));
+      assert.ok(steady(on), `${on} fps while hidden`);
+      await driver.setEnabled(page, false);
+      assert.equal(await page.evaluate(() => made.document.hidden), true, 'off again');
+      await page.close();
+    });
+
     test('animation runs when the page blocks workers and blob URLs', async () => {
       const page = await openHidden('/csp');
       const rate = await page.evaluate(async () => {

@@ -484,7 +484,11 @@
               // A new page in the same window drops the frames of the old one.
               if (entry.doc !== currentDoc()) return null;
               apply(nativeCAF, win, [id]);
-              return apply(bind, entry.cb, [undefined, entry.legacy ? timeOrigin + ts : ts]);
+              try {
+                return apply(bind, entry.cb, [undefined, entry.legacy ? timeOrigin + ts : ts]);
+              } catch (_) {
+                return entry.cb; // e.g. a revoked proxy; the browser reports it
+              }
             }]);
           }]);
         },
@@ -724,7 +728,7 @@
           const result = apply(desc.get, self, []);
           if (result !== null) {
             try {
-              patchRealm(prop === 'contentDocument' ? apply(defaultViewGet, result, []) : result);
+              patchFrame(prop === 'contentDocument' ? apply(defaultViewGet, result, []) : result);
             } catch (_) { /* cross-origin */ }
           }
           return result;
@@ -815,14 +819,7 @@
     const queue = (fn) => apply(topQueueMicrotask, top, [fn]);
     const step = () => {
       while (next < jobs.length) {
-        let cb = null;
-        try {
-          cb = jobs[next++]();
-        } catch (err) {
-          // A callback that can't be called, e.g. a revoked proxy. The browser
-          // reports the error, and the other callbacks go on.
-          cb = () => { throw err; };
-        }
+        const cb = jobs[next++]();
         if (cb === null) continue;
         queue(cb);
         queue(settle);
@@ -914,6 +911,11 @@
   // from one frame looks native in all of them, and each realm is patched once.
   const onJoin = (e) => {
     const request = apply(detailGet, e, []);
+    if (request.frame) {
+      request.done = true;
+      patchRealm(request.frame);
+      return;
+    }
     if (request.fakes) return; // answered
     request.fakes = fakes;
     request.patchedRealms = patchedRealms;
@@ -938,6 +940,20 @@
       if (listen) listen();
     }
   };
+  // Patches die with the script that made them, so only a frame above `win` may
+  // patch it. A page can reach other frames too, e.g. one that a widget's iframe
+  // added to the main page. Then the nearest script above that frame does it.
+  function patchFrame(win) {
+    const request = { frame: win, done: false };
+    for (let w = win; w !== w.parent && !request.done;) {
+      w = w.parent;
+      if (w === top) {
+        patchRealm(win);
+        return;
+      }
+      if (JOIN) emit(w, JOIN, request);
+    }
+  }
   function listenToFocus() {
     apply(addEL, currentTopDoc(), [nonce, onState, true]);
     if (JOIN) apply(addEL, top, [JOIN, onJoin, true]);
