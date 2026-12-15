@@ -16,6 +16,9 @@ jobs:
       - run: npm run lint
       - name: Install Chrome for Testing
         run: npx puppeteer browsers install chrome
+      # Ubuntu blocks the user namespaces that Chrome's sandbox needs.
+      - name: Allow the Chrome sandbox
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Install Firefox
         run: echo "FIREFOX_BIN=$(npx @puppeteer/browsers install firefox@stable --path ~/.cache/ff | awk '{print $2}')" >> "$GITHUB_ENV"
       - name: End-to-end tests
