@@ -1,0 +1,197 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Focus edge cases</title>
+<script>
+// Frames per second of a requestAnimationFrame loop. Counts by a wall clock,
+// because the browser slows timers in hidden tabs.
+window.fps = (win = window, name = 'requestAnimationFrame', ms = 1500) => new Promise((resolve) => {
+  let n = 0;
+  const start = performance.now();
+  const loop = () => {
+    n++;
+    const t = performance.now() - start;
+    if (t > ms) resolve(n / (t / 1000));
+    else win[name](loop);
+  };
+  win[name](loop);
+  setTimeout(() => resolve(n / ((performance.now() - start) / 1000)), ms + 2000);
+});
+
+// What a same-origin window shows. All true means that the spoof is complete.
+window.looksActive = (w) => w.document.hidden === false && w.document.visibilityState === 'visible' && w.document.hasFocus() === true;
+
+// Each way to get a fresh iframe window before any script could run in it.
+window.iframeRoutes = () => {
+  const out = {};
+  const add = (name, fn) => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    try { out[name] = fn(host); } catch (e) { out[name] = String(e); }
+    host.remove();
+  };
+  const make = () => document.createElement('iframe');
+  add('append', (h) => { const f = make(); h.append(f); return looksActive(f.contentWindow); });
+  add('window index', (h) => { const n = window.length; h.append(make()); return looksActive(window[n]); });
+  add('contentDocument', (h) => { const f = make(); h.append(f); return looksActive(f.contentDocument.defaultView); });
+  add('onload', (h) => { let seen = 'no load'; const f = make(); f.onload = () => { seen = looksActive(f.contentWindow); }; h.append(f); return seen === 'no load' ? true : seen; });
+  add('onload index', (h) => { let seen = true; const n = window.length; const f = make(); f.onload = () => { seen = looksActive(window[n]); }; h.append(f); return seen; });
+  add('shadow root', (h) => { const f = make(); h.attachShadow({ mode: 'closed' }).append(f); return looksActive(f.contentWindow); });
+  add('innerHTML', (h) => { h.innerHTML = '<iframe></iframe>'; return looksActive(h.firstChild.contentWindow); });
+  add('outerHTML', (h) => { const d = document.createElement('p'); h.append(d); const n = window.length; d.outerHTML = '<iframe></iframe>'; return looksActive(window[n]); });
+  add('insertAdjacentHTML', (h) => { const n = window.length; h.insertAdjacentHTML('afterbegin', '<iframe></iframe>'); return looksActive(window[n]); });
+  add('range', (h) => { const n = window.length; const r = document.createRange(); r.selectNodeContents(h); r.insertNode(make()); return looksActive(window[n]); });
+  add('template', (h) => { const t = document.createElement('template'); t.innerHTML = '<iframe></iframe>'; const n = window.length; h.append(t.content); return looksActive(window[n]); });
+  add('srcdoc', (h) => { const f = make(); f.srcdoc = '<p>x'; h.append(f); return looksActive(f.contentWindow); });
+  add('sandbox', (h) => { const f = make(); f.sandbox = 'allow-same-origin'; h.append(f); return looksActive(f.contentWindow); });
+  add('sandbox by innerHTML', (h) => { const n = window.length; h.innerHTML = '<iframe sandbox="allow-same-origin"></iframe>'; return looksActive(window[n]); });
+  add('object', (h) => { const f = document.createElement('object'); f.type = 'text/html'; f.data = 'about:blank'; h.append(f); return f.contentWindow ? looksActive(f.contentWindow) : true; });
+  add('nested', (h) => { const f = make(); h.append(f); const g = f.contentDocument.createElement('iframe'); f.contentDocument.body.append(g); return looksActive(g.contentWindow); });
+  add('custom element', (h) => {
+    let seen = 'not called';
+    const name = `x-${Math.random().toString(36).slice(2)}`;
+    customElements.define(name, class extends HTMLElement {
+      connectedCallback() { const f = make(); this.append(f); seen = looksActive(f.contentWindow); }
+    });
+    h.innerHTML = `<${name}></${name}>`;
+    return seen;
+  });
+  add('write in child', (h) => {
+    const f = make(); h.append(f);
+    f.contentDocument.open(); f.contentDocument.write('<p>x</p>'); f.contentDocument.close();
+    return looksActive(f.contentWindow);
+  });
+  return out;
+};
+
+// Our functions as seen with the tools of another window, and the reverse.
+window.crossRealm = (other) => {
+  const src = (w, fn) => w.Function.prototype.toString.call(fn);
+  const get = (w, p) => Object.getOwnPropertyDescriptor(w.Document.prototype, p).get;
+  const bad = [];
+  const check = (name, v) => { if (!v) bad.push(name); };
+  for (const [a, b, dir] of [[window, other, 'child by top'], [other, window, 'top by child']]) {
+    for (const p of ['hidden', 'visibilityState']) check(`${dir} ${p}`, src(a, get(b, p)).includes('[native code]'));
+    for (const fn of [b.Document.prototype.hasFocus, b.requestAnimationFrame, b.Node.prototype.appendChild, b.Function.prototype.toString]) {
+      check(`${dir} ${fn.name}`, src(a, fn).includes('[native code]') && src(a, fn).includes(fn.name));
+      check(`${dir} proto ${fn.name}`, Object.getPrototypeOf(fn) === b.Function.prototype);
+    }
+  }
+  return bad;
+};
+
+// Shape of everything a page can inspect, to compare with a stock browser.
+window.snapshot = () => {
+  const out = {};
+  const shape = (f) => `${f.name}|${f.length}|${'prototype' in f}|${Object.getPrototypeOf(f) === Function.prototype}|`
+    + `${Reflect.ownKeys(f).map(String).sort()}|${Function.prototype.toString.call(f)}`;
+  const describe = (owner, label) => {
+    for (const key of Reflect.ownKeys(owner)) {
+      let d;
+      try { d = Object.getOwnPropertyDescriptor(owner, key); } catch { continue; }
+      if (!d) continue;
+      let text = `${d.enumerable}|${d.configurable}|${d.writable}`;
+      for (const k of ['get', 'set', 'value']) if (typeof d[k] === 'function') { try { text += `|${k}:${shape(d[k])}`; } catch (e) { text += `|${k}:${e}`; } }
+      out[`${label}.${String(key)}`] = text;
+    }
+    out[`${label} (order)`] = Reflect.ownKeys(owner).map(String).join();
+  };
+  const mine = new Set(['fps', 'looksActive', 'iframeRoutes', 'crossRealm', 'snapshot', 'errors', 'log', 'early', 'frameRules']);
+  for (const key of Object.getOwnPropertyNames(window)) {
+    if (mine.has(key) || /puppeteer|^cdc_|^\d+$/.test(key)) continue;
+    const d = Object.getOwnPropertyDescriptor(window, key);
+    const v = d && d.value;
+    if (typeof v !== 'function') continue;
+    out[`window.${key}`] = `${d.enumerable}|${d.configurable}|${d.writable}|${shape(v)}`;
+    if (v.prototype) describe(v.prototype, key);
+  }
+  describe(document, 'document');
+  describe(Reflect, 'Reflect');
+  return out;
+};
+
+// Error text and stack for wrong use of each function that Focus replaces.
+window.errors = () => {
+  const out = {};
+  const getter = (o, p) => Object.getOwnPropertyDescriptor(o, p).get;
+  const cases = {
+    hidden: () => getter(Document.prototype, 'hidden').call({}),
+    visibilityState: () => getter(Document.prototype, 'visibilityState').call(null),
+    hasFocus: () => document.hasFocus.call({}),
+    'new hasFocus': () => new document.hasFocus(),
+    'rAF none': () => requestAnimationFrame(),
+    'rAF string': () => requestAnimationFrame('x'),
+    'rAF receiver': () => requestAnimationFrame.call({}, () => {}),
+    'cAF receiver': () => cancelAnimationFrame.call({}, 1),
+    'cAF none': () => cancelAnimationFrame(),
+    appendChild: () => document.body.appendChild(null),
+    'appendChild cycle': () => document.body.appendChild(document.documentElement),
+    'toString receiver': () => Function.prototype.toString.call({}),
+    innerHTML: () => Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML').set.call({}, ''),
+    contentWindow: () => getter(HTMLIFrameElement.prototype, 'contentWindow').call({}),
+    // Not `x.outerHTML = y`: there Chrome leaves the caller out of the stack,
+    // and a replaced setter can't know how it was called.
+    'outerHTML on the root': () => Object.getOwnPropertyDescriptor(Element.prototype, 'outerHTML').set.call(document.documentElement, '<p>'),
+    'innerHTML setter': () => { Element.prototype.innerHTML = ''; },
+    'entry name': () => getter(PerformanceEntry.prototype, 'name').call({}),
+    getEntriesByType: () => performance.getEntriesByType(),
+    'PerformanceObserver call': () => PerformanceObserver(() => {}),
+    'PerformanceObserver none': () => new PerformanceObserver(),
+    'observe none': () => new PerformanceObserver(() => {}).observe(),
+    'observe receiver': () => PerformanceObserver.prototype.observe.call({}, { type: 'mark' }),
+  };
+  for (const [name, fn] of Object.entries(cases)) {
+    for (const mode of ['stack', 'sites']) {
+      if (mode === 'sites') Error.prepareStackTrace = (e, sites) => sites.map((s) => `${s.getFunctionName()}@${s.getFileName()}:${s.getLineNumber()}`).join('\n');
+      try {
+        fn();
+        out[`${name} ${mode}`] = 'no error';
+      } catch (e) {
+        out[`${name} ${mode}`] = `${e.name}|${e.message}|${e instanceof TypeError}|${e.fileName || e.filename}|${e.lineNumber}|${e.columnNumber}|${Reflect.ownKeys(e).map(String)}|${e.stack}`
+          .replaceAll(location.origin, '').replaceAll(location.search, '');
+      }
+      if (mode === 'sites') delete Error.prepareStackTrace;
+    }
+  }
+  return out;
+};
+
+// Order, timestamp, errors and stack of animation callbacks. It's here and not in
+// the test file, because Chrome hides error text from injected scripts.
+window.frameRules = async () => {
+  const out = { order: [], events: [], reported: [], stack: '' };
+  window.addEventListener('error', (e) => { out.reported.push(e.message); e.preventDefault(); });
+  const raf = requestAnimationFrame;
+  let cancelled;
+  await new Promise((resolve) => {
+    raf(function first(ts) {
+      out.order.push('first');
+      out.timestamp = typeof ts === 'number' && Math.abs(ts - performance.now()) < 100;
+      out.events.push(window.event === undefined);
+      out.stack = new Error('x').stack;
+      Promise.resolve().then(() => out.order.push('promise'));
+      cancelAnimationFrame(cancelled);
+    });
+    raf(() => { out.order.push('second'); throw new Error('from a callback'); });
+    cancelled = raf(() => out.order.push('cancelled'));
+    raf(() => { out.order.push('third'); raf(resolve); });
+  });
+  out.id = raf(() => {}) > 0;
+  return out;
+};
+
+// Leave events, counted by listeners that are as early as a page can make them.
+window.log = [];
+for (const t of ['visibilitychange', 'webkitvisibilitychange', 'blur', 'focus', 'focusin', 'focusout', 'freeze', 'resume']) {
+  window.addEventListener(t, () => log.push(t), true);
+}
+</script>
+</head>
+<body>
+<iframe id="own" src="/detector.html"></iframe>
+<iframe id="blank"></iframe>
+<script>window.early = { hidden: document.hidden, blank: frames[1].document.hidden };</script>
+<input id="field">
+</body>
+</html>

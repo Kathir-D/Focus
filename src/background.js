@@ -38,11 +38,20 @@ async function renderNotRunning(tabId) {
   }
 }
 
-async function toggle(tab) {
+// Two quick clicks must turn the tab on and off again, so toggles wait in line.
+let queue = Promise.resolve();
+function toggle(tab) {
+  queue = queue.then(() => toggleNow(tab)).catch(() => {});
+  return queue;
+}
+
+async function toggleNow(tab) {
   if (!tab || tab.id === undefined || tab.id < 0) return;
   const on = !(await isEnabled(tab.id));
   await setEnabled(tab.id, on);
   await renderBadge(tab.id, on);
+  // Ask the browser not to unload the tab to save memory.
+  Promise.resolve(api.tabs.update(tab.id, { autoDiscardable: !on })).catch(() => {});
   const msg = { type: 'focus:state', enabled: on };
   // Reaches every frame of the tab that has the bridge loaded.
   api.tabs.sendMessage(tab.id, msg).catch(() => {});
@@ -77,4 +86,30 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 api.tabs.onRemoved.addListener((tabId) => {
   setEnabled(tabId, false).catch(() => {});
+});
+
+// The browser can give a tab a new id, for example when it unloads it.
+api.tabs.onReplaced?.addListener(async (newId, oldId) => {
+  if (!(await isEnabled(oldId))) return;
+  await setEnabled(newId, true);
+  await setEnabled(oldId, false);
+});
+
+// Clock for requestAnimationFrame in hidden tabs: one tick per request, at most
+// 60 per second. See requestTick in content/bridge.js.
+const FRAME = 1000 / 60;
+api.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'focus:clock') return;
+  let due = 0;
+  port.onMessage.addListener(() => {
+    const now = performance.now();
+    due = Math.max(now, due + FRAME);
+    setTimeout(() => {
+      try {
+        port.postMessage(0);
+      } catch (_) {
+        // The page is gone.
+      }
+    }, due - now);
+  });
 });

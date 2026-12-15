@@ -3,16 +3,25 @@ import { appendFileSync, cpSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import puppeteer from 'puppeteer';
 
 export const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
+// /csp serves the detector page with workers and blob URLs blocked, and
+// /trusted serves the edge case page with Trusted Types on.
+const SPECIAL = {
+  csp: ['detector.html', "default-src 'self' 'unsafe-inline'; worker-src 'none'"],
+  trusted: ['edge.html', "require-trusted-types-for 'script'"],
+};
 export function serveFixtures() {
   const server = createServer((req, res) => {
     try {
-      const name = new URL(req.url, 'http://x').pathname.replace(/^\/+/, '') || 'detector.html';
+      const path = new URL(req.url, 'http://x').pathname.replace(/^\/+/, '') || 'detector.html';
+      const [name, policy] = SPECIAL[path] ?? [path];
       if (!/^[\w.-]+$/.test(name)) throw new Error('bad path');
       const body = readFileSync(join(root, 'test', 'fixtures', name));
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      const csp = policy ? { 'content-security-policy': policy } : {};
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', ...csp });
       res.end(body);
     } catch {
       res.writeHead(404).end();
@@ -20,10 +29,25 @@ export function serveFixtures() {
   });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
-      resolve({ url: `http://127.0.0.1:${server.address().port}/detector.html`, close: () => server.close() });
+      const { port } = server.address();
+      resolve({
+        base: `http://127.0.0.1:${port}`,
+        otherOrigin: `http://localhost:${port}`,
+        url: `http://127.0.0.1:${port}/detector.html`,
+        close: () => server.close(),
+      });
     });
   });
 }
+
+// Puppeteer turns off Chrome's background throttling. Users have it, so do we.
+export const launchChrome = (options = {}) => puppeteer.launch({
+  headless: !process.env.HEADED,
+  pipe: true,
+  ignoreDefaultArgs: ['--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
+    '--disable-renderer-backgrounding'],
+  ...options,
+});
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

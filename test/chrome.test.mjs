@@ -4,8 +4,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import puppeteer from 'puppeteer';
-import { root, serveFixtures, sleep, leaveCounts, iframeRoundTrip } from './helpers.mjs';
+import { root, launchChrome, serveFixtures, sleep, leaveCounts, iframeRoundTrip } from './helpers.mjs';
 
 const ext = join(root, 'dist', 'chrome');
 // Playwright is not used because it force-enables focus emulation on every page.
@@ -15,7 +14,7 @@ let sw;
 
 before(async () => {
   server = await serveFixtures();
-  browser = await puppeteer.launch({ headless: !process.env.HEADED, pipe: true, enableExtensions: [ext] });
+  browser = await launchChrome({ enableExtensions: [ext] });
   const target = await browser.waitForTarget(
     (t) => t.type() === 'service_worker' && t.url().endsWith('/background.js'),
   );
