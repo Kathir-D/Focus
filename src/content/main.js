@@ -131,6 +131,18 @@
   const topHiddenGet = ObjectGetOwnPropertyDescriptor(Document.prototype, 'hidden').get;
   const isReallyHidden = () => R.apply(topHiddenGet, topDocument, []);
 
+  // document.open() removes every listener from the document and its window, so
+  // ours go back right after it. Adding one that is still there does nothing.
+  const listeners = new WeakMapCtor(); // window -> function that adds them
+  const defaultViewGet = ObjectGetOwnPropertyDescriptor(Document.prototype, 'defaultView').get;
+  const listenAgain = (openedDoc) => {
+    const win = R.apply(defaultViewGet, openedDoc, []);
+    if (win === null) return;
+    const listen = R.apply(wmGet, listeners, [win]);
+    if (listen) listen();
+    if (openedDoc === docRef) R.apply(addEL, docRef, [nonce, onState, true]);
+  };
+
   const patchRealm = (win) => {
     let D;
     if (R.apply(wsHas, patchedRealms, [win]) || R.apply(wsHas, crossOriginRealms, [win])) return;
@@ -236,12 +248,10 @@
       kickTicker();
       if (enabled) swallow(e);
     };
-    listenAll(VISIBILITY_EVENTS, onVisibility);
 
     const onLifecycle = (e) => {
       if (enabled && e.isTrusted) swallow(e);
     };
-    listenAll(LIFECYCLE_EVENTS, onLifecycle);
 
     // True while the user is anywhere in this page: the outermost same-origin
     // document has focus, or one of its iframes does.
@@ -303,7 +313,6 @@
         if (restoring || windowBlurred) swallow(e);
       }
     };
-    listenAll(FOCUS_EVENTS, onFocus);
 
     // Pointer leaving/entering the viewport (relatedTarget === null). Pointer
     // events from touch/pen are left alone since they always end this way.
@@ -313,7 +322,15 @@
       if (!(e instanceof MouseEventCtor)) return;
       if (R.apply(relatedTargetGet, e, []) === null) swallow(e);
     };
-    listenAll(POINTER_EVENTS, onPointer);
+
+    const listen = () => {
+      listenAll(VISIBILITY_EVENTS, onVisibility);
+      listenAll(LIFECYCLE_EVENTS, onLifecycle);
+      listenAll(FOCUS_EVENTS, onFocus);
+      listenAll(POINTER_EVENTS, onPointer);
+    };
+    listen();
+    R.apply(wmSet, listeners, [win, listen]);
 
     // -- requestAnimationFrame shim -------------------------------------------
     // Browsers stop rAF in hidden tabs. The page's own callback always goes to
@@ -417,6 +434,19 @@
         }),
       });
     };
+    const wrapOpen = (name) => {
+      const desc = ObjectGetOwnPropertyDescriptor(DP, name);
+      const nativeFn = desc.value;
+      ObjectDefineProperty(DP, name, {
+        ...desc,
+        value: makeMethod(name, nativeFn.length, (self, args) => {
+          const result = R.apply(nativeFn, self, args);
+          listenAgain(self);
+          patchChildren();
+          return result;
+        }),
+      });
+    };
     const wrapSetter = (proto, prop) => {
       const desc = proto && ObjectGetOwnPropertyDescriptor(proto, prop);
       if (!desc || !desc.set) return;
@@ -440,7 +470,11 @@
     wrapAll(NodeP, ['appendChild', 'insertBefore', 'replaceChild']);
     wrapAll(ElP, ['append', 'prepend', 'replaceChildren', 'before', 'after', 'replaceWith',
       'insertAdjacentElement', 'insertAdjacentHTML', 'setHTMLUnsafe']);
-    wrapAll(DP, ['append', 'prepend', 'replaceChildren', 'write', 'writeln']);
+    wrapAll(DP, ['append', 'prepend', 'replaceChildren']);
+    wrapOpen('open');
+    // These open the document first if it has finished loading.
+    wrapOpen('write');
+    wrapOpen('writeln');
     wrapAll(DFP, ['append', 'prepend', 'replaceChildren']);
     wrapAll(CDP, ['before', 'after', 'replaceWith']);
     wrapSetter(ElP, 'innerHTML');

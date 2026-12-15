@@ -7,10 +7,12 @@ works one tab at a time.
 ## Use
 
 Click the toolbar button, or press <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>,
-on the tab you want to keep active. An **ON** badge marks enabled tabs. A
-**!** badge means the tab was open before Focus was installed: reload it once. The
+on the tab you want to keep active. An **ON** badge marks enabled tabs. The
 setting lasts through reloads and navigation in that tab until you turn it off
 or close the tab.
+
+A **!** badge means Focus isn't running on that page. Reload a tab that was open
+before the install. Browser pages aren't supported.
 
 ## What the page sees while it's on
 
@@ -48,6 +50,10 @@ in Chrome and Firefox.
   focus events when the user comes back.
 - In Firefox, the window `blur` is also hidden when focus moves into one of the
   page's own iframes.
+- If a page calls `document.write()` on a loaded document without
+  `document.open()`, scripts in the new content can still see leave events.
+- A page can still detect the overrides if it checks them with functions from a
+  same-origin iframe that loaded from its own URL.
 - Using this to get around exam proctoring or workplace monitoring may break
   those services' terms.
 
