@@ -49,4 +49,6 @@
   requestState();
   // A page restored by Back/Forward doesn't reload, and it missed any toggle.
   window.addEventListener('pageshow', (e) => { if (e.persisted) requestState(); }, true);
+  // Showing a prerendered page clears the badge; asking again restores it.
+  document.addEventListener('prerenderingchange', requestState, { once: true });
 })();

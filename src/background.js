@@ -32,7 +32,7 @@ async function renderNotRunning(tabId) {
   try {
     await api.action.setBadgeText({ tabId, text: '!' });
     await api.action.setBadgeBackgroundColor({ tabId, color: '#b35900' });
-    await api.action.setTitle({ tabId, title: 'Focus is not running here yet — reload this page to start it' });
+    await api.action.setTitle({ tabId, title: 'Focus is not running here. Reload the page. Browser pages are not supported.' });
   } catch (_) {
     // Tab closed in the meantime.
   }
@@ -43,9 +43,12 @@ async function toggle(tab) {
   const on = !(await isEnabled(tab.id));
   await setEnabled(tab.id, on);
   await renderBadge(tab.id, on);
+  const msg = { type: 'focus:state', enabled: on };
+  // Reaches every frame of the tab that has the bridge loaded.
+  api.tabs.sendMessage(tab.id, msg).catch(() => {});
   try {
-    // Reaches every frame of the tab that has the bridge loaded.
-    await api.tabs.sendMessage(tab.id, { type: 'focus:state', enabled: on });
+    // Only the top frame shows that the page itself is covered.
+    await api.tabs.sendMessage(tab.id, msg, { frameId: 0 });
   } catch (_) {
     // No content script: a browser page, or a tab that Chrome already had open
     // when the extension was installed or updated.
