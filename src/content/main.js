@@ -20,6 +20,7 @@
   const wmSet = WeakMap.prototype.set;
   const wsHas = WeakSet.prototype.has;
   const wsAdd = WeakSet.prototype.add;
+  const isPrototypeOf = Object.prototype.isPrototypeOf;
   const bind = Function.prototype.bind;
   const strSlice = String.prototype.slice;
   const regExec = RegExp.prototype.exec;
@@ -183,6 +184,16 @@
   // ---- Per-realm patching ---------------------------------------------------
   // Visibility is the same for every frame in a tab, so one document is enough.
   const topHiddenGet = ObjectGetOwnPropertyDescriptor(Document.prototype, 'hidden').get;
+  // False once this frame has loaded another page. Old elements can still call
+  // this script, but `top` then means the new page, which has its own script.
+  const ownDocumentProto = Document.prototype;
+  const isCurrent = () => {
+    try {
+      return apply(isPrototypeOf, ownDocumentProto, [apply(topDocumentGet, top, [])]);
+    } catch (_) {
+      return false; // cross-origin
+    }
+  };
   const isReallyHidden = () => apply(topHiddenGet, apply(topDocumentGet, top, []), []);
 
   // document.open() removes every listener from the document and its window, so
@@ -431,6 +442,7 @@
     const onLoad = () => patchChildren();
 
     const listen = () => {
+      if (!apply(isPrototypeOf, DP, [currentDoc()])) return; // another page now
       sawBlur = false; // a new document hasn't seen anything yet
       listenAll(['load'], onLoad);
       listenAll(VISIBILITY_EVENTS, onVisibility);
@@ -463,7 +475,7 @@
       // False once the iframe is removed or has loaded another page.
       const isAlive = () => {
         try {
-          return !win.closed && win.Document === D;
+          return !win.closed && apply(isPrototypeOf, DP, [currentDoc()]);
         } catch (_) {
           return false;
         }
@@ -659,6 +671,7 @@
     // insertion path.
     const lengthGet = ObjectGetOwnPropertyDescriptor(win, 'length')?.get;
     const patchChildren = () => {
+      if (!isCurrent()) return;
       let n = 0;
       try {
         n = lengthGet ? apply(lengthGet, win, []) : 0;
@@ -947,7 +960,7 @@
     const request = { frame: win, done: false };
     for (let w = win; w !== w.parent && !request.done;) {
       w = w.parent;
-      if (w === top) {
+      if (w === top && isCurrent()) {
         patchRealm(win);
         return;
       }

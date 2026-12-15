@@ -162,6 +162,42 @@ for (const [name, driver] of Object.entries(drivers)) {
       await page.close();
     });
 
+    test('the old script of a frame that loaded another page changes nothing', async () => {
+      const page = await openPage();
+      await page.evaluate(async () => {
+        const own = document.querySelector('#own');
+        const box = own.contentDocument.createElement('div');
+        const oldGet = Object.getOwnPropertyDescriptor(own.contentWindow.HTMLIFrameElement.prototype, 'contentWindow').get;
+        const oldInsert = own.contentWindow.Node.prototype.appendChild;
+        document.body.append(box);
+        const load = (f, src) => new Promise((resolve) => { f.onload = resolve; f.src = src; });
+        await load(own, '/detector.html?new');
+        // Both of these run the old script while the nested frames are still empty.
+        window.nested = [];
+        for (const touch of [() => box.append('x'), (f) => oldGet.call(f)]) {
+          const f = own.contentDocument.createElement('iframe');
+          const loaded = load(f, '/edge.html');
+          oldInsert.call(own.contentDocument.body, f);
+          touch(f);
+          await loaded;
+          nested.push(f.contentWindow);
+        }
+      });
+      for (const i of [0, 1]) {
+        const rate = await page.evaluate((n) => fps(nested[n]), i);
+        assert.ok(rate > 20, `frame ${i}: ${rate} fps with Focus off`);
+      }
+      await driver.setEnabled(page, true);
+      await hide();
+      for (const i of [0, 1]) {
+        assert.equal(await page.evaluate((n) => looksActive(nested[n]), i), true, `frame ${i}`);
+        const rate = await page.evaluate((n) => fps(nested[n]), i);
+        assert.ok(steady(rate), `frame ${i}: ${rate} fps while hidden`);
+      }
+      await driver.setEnabled(page, false);
+      await page.close();
+    });
+
     test('animation runs when the page blocks workers and blob URLs', async () => {
       const page = await openHidden('/csp');
       const rate = await page.evaluate(async () => {
