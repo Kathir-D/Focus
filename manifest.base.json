@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Focus — Always Active Tab",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Keep chosen tabs looking visible and focused, even when you switch away.",
   "permissions": ["storage"],
   "host_permissions": ["<all_urls>"],

@@ -8,7 +8,7 @@
 import { join } from 'node:path';
 import { rmSync } from 'node:fs';
 import puppeteer from 'puppeteer';
-import { root, prepareFirefoxExtension, sleep } from './helpers.mjs';
+import { root, launchChrome, prepareFirefoxExtension, sleep } from './helpers.mjs';
 
 const URL_ = 'https://webbrowsertools.com/test-always-active/';
 const which = process.argv[2] || 'chrome';
@@ -20,7 +20,7 @@ let extDir;
 let toggle;
 let activate;
 if (which === 'chrome') {
-  browser = await puppeteer.launch({ headless: !process.env.HEADED, pipe: true, enableExtensions: [join(root, 'dist', 'chrome')] });
+  browser = await launchChrome({ enableExtensions: [join(root, 'dist', 'chrome')] });
   const t = await browser.waitForTarget((x) => x.type() === 'service_worker' && x.url().endsWith('/background.js'));
   const sw = await t.worker();
   toggle = async (page, on) => {

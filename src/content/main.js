@@ -7,7 +7,10 @@
 
   // ---- Natives captured before any page script can touch them -------------
   const top = window;
-  const R = Reflect;
+  // A page can replace Reflect.apply, so it's captured too.
+  const apply = Reflect.apply;
+  const setPrototypeOf = Object.setPrototypeOf;
+  const ProxyCtor = Proxy;
   const ObjectDefineProperty = Object.defineProperty;
   const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const WeakMapCtor = WeakMap;
@@ -17,6 +20,10 @@
   const wmSet = WeakMap.prototype.set;
   const wsHas = WeakSet.prototype.has;
   const wsAdd = WeakSet.prototype.add;
+  const isPrototypeOf = Object.prototype.isPrototypeOf;
+  const bind = Function.prototype.bind;
+  const strSlice = String.prototype.slice;
+  const regExec = RegExp.prototype.exec;
   const strSplit = String.prototype.split;
   const strIncludes = String.prototype.includes;
   const arrFilter = Array.prototype.filter;
@@ -26,28 +33,38 @@
   const mapSet = Map.prototype.set;
   const mapDelete = Map.prototype.delete;
   const mapClear = Map.prototype.clear;
-  const mapGet = Map.prototype.get;
   const mapHas = Map.prototype.has;
   const mapForEach = Map.prototype.forEach;
   const mapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
-  const WorkerCtor = typeof Worker === 'function' ? Worker : null;
-  const BlobCtor = Blob;
-  const createObjectURL = URL.createObjectURL;
-  const revokeObjectURL = URL.revokeObjectURL;
-  const workerPostMessage = WorkerCtor ? Worker.prototype.postMessage : null;
   const mathRandom = Math.random;
   const numToString = Number.prototype.toString;
   const perfNow = Performance.prototype.now;
   const topSetTimeout = top.setTimeout;
   const topClearTimeout = top.clearTimeout;
+  const topQueueMicrotask = top.queueMicrotask;
+  const addEL = EventTarget.prototype.addEventListener;
+  const removeEL = EventTarget.prototype.removeEventListener;
+  const dispatch = EventTarget.prototype.dispatchEvent;
+  const CustomEventCtor = CustomEvent;
+  const detailGet = ObjectGetOwnPropertyDescriptor(CustomEvent.prototype, 'detail').get;
+  const topDocumentGet = ObjectGetOwnPropertyDescriptor(top, 'document').get;
 
-  const fakes = new WeakMapCtor(); // fake function -> native-looking source
-  const patchedRealms = new WeakSetCtor();
+  // Not for...of: a page can replace the array iterator.
+  const each = (items, fn) => {
+    for (let i = 0; i < items.length; i++) fn(items[i]);
+  };
+
+  let fakes = new WeakMapCtor(); // fake function -> native-looking source
+  // Realms are known by their Document constructor. A window object stays the
+  // same when an iframe navigates, but the realm behind it changes.
+  let patchedRealms = new WeakSetCtor(); // patched by any Focus script
+  const ownRealms = new WeakSetCtor(); // patched by this one
   const crossOriginRealms = new WeakSetCtor();
   let realms = []; // per-realm state for the rAF ticker
   let enabled = false;
 
   // Our own script URL prefix, so we can scrub our frames from error stacks.
+  // Firefox shows "<anonymous code>" for these scripts instead of the URL.
   let ownOrigin = '';
   try {
     throw new Error();
@@ -55,65 +72,104 @@
     const m = /(?:chrome|moz|safari-web)-extension:\/\/[^/\s)]+/.exec(String(e.stack));
     if (m) ownOrigin = m[0];
   }
+  const ownFrame = ownOrigin || '<anonymous code>';
 
-  const scrub = (err) => {
-    if (!ownOrigin || err === null || (typeof err !== 'object' && typeof err !== 'function')) return err;
+  const isForeign = (line) => !apply(strIncludes, line, [ownFrame]);
+  const cleanStack = (stack) => (
+    apply(arrJoin, apply(arrFilter, apply(strSplit, stack, ['\n']), [isForeign]), ['\n']));
+  // File, line and column of the first frame in a Firefox stack.
+  const firstPlace = (stack) => apply(regExec, /^[^\n]*@([^\n]*):(\d+):(\d+)(?:\n|$)/, [stack]);
+
+  // Removes our frames from an error that a native function threw.
+  const scrub = (err, ErrorCtor) => {
+    if (err === null || (typeof err !== 'object' && typeof err !== 'function')) return err;
     try {
-      const stack = err.stack;
-      if (typeof stack === 'string' && R.apply(strIncludes, stack, [ownOrigin])) {
-        const lines = R.apply(strSplit, stack, ['\n']);
-        const kept = R.apply(arrFilter, lines, [(l) => !R.apply(strIncludes, l, [ownOrigin])]);
-        err.stack = R.apply(arrJoin, kept, ['\n']);
+      if (!ownOrigin) {
+        // Firefox: wrapStack cleans `stack`, but the place is stored on the error.
+        if (err.fileName !== ownFrame) return err;
+        const place = firstPlace(err.stack);
+        if (place) {
+          err.fileName = place[1];
+          err.lineNumber = +place[2];
+          err.columnNumber = +place[3];
+        }
+        return err;
       }
+      // A page's Error.prepareStackTrace gets the raw frames the first time
+      // `stack` is read. Read it here first, with our frames left out.
+      const prepareDesc = ObjectGetOwnPropertyDescriptor(ErrorCtor, 'prepareStackTrace');
+      if (prepareDesc && prepareDesc.configurable && typeof prepareDesc.value === 'function') {
+        const isPageSite = (site) => isForeign(`${site.getFileName()}`);
+        ObjectDefineProperty(ErrorCtor, 'prepareStackTrace', {
+          ...prepareDesc,
+          value: (e, sites) => apply(prepareDesc.value, ErrorCtor, [e, apply(arrFilter, sites, [isPageSite])]),
+        });
+        try {
+          void err.stack;
+        } finally {
+          ObjectDefineProperty(ErrorCtor, 'prepareStackTrace', prepareDesc);
+        }
+      }
+      const stack = err.stack;
+      if (typeof stack === 'string' && !isForeign(stack)) err.stack = cleanStack(stack);
     } catch (_) { /* stack not writable — leave it */ }
     return err;
   };
 
-  const markNative = (fn, name) => {
-    R.apply(wmSet, fakes, [fn, `function ${name}() { [native code] }`]);
+  // The realm being patched. New functions belong to it, as native ones do.
+  let realmFunctionProto = Function.prototype;
+  let realmError = Error;
+  let realmToString = Function.prototype.toString;
+  // `native` is the function that `fn` replaces; its text differs by browser.
+  const markNative = (fn, native) => {
+    setPrototypeOf(fn, realmFunctionProto);
+    apply(wmSet, fakes, [fn, apply(realmToString, native, [])]);
     return fn;
   };
 
   // Build a native-looking method: correct name/length, non-constructible,
   // registered for toString spoofing, our frames scrubbed from thrown errors.
-  const makeMethod = (name, length, impl) => {
+  const makeMethod = (native, name, length, impl) => {
+    const ErrorCtor = realmError;
     const fn = {
       [name](...args) {
         try {
           return impl(this, args);
         } catch (e) {
-          throw scrub(e);
+          throw scrub(e, ErrorCtor);
         }
       },
     }[name];
     ObjectDefineProperty(fn, 'length', { value: length, writable: false, enumerable: false, configurable: true });
-    return markNative(fn, name);
+    return markNative(fn, native);
   };
 
-  const makeGetter = (prop, impl) => {
+  const makeGetter = (native, prop, impl) => {
+    const ErrorCtor = realmError;
     const getter = ObjectGetOwnPropertyDescriptor({
       get [prop]() {
         try {
           return impl(this);
         } catch (e) {
-          throw scrub(e);
+          throw scrub(e, ErrorCtor);
         }
       },
     }, prop).get;
-    return markNative(getter, `get ${prop}`);
+    return markNative(getter, native);
   };
 
-  const makeSetter = (prop, impl) => {
+  const makeSetter = (native, prop, impl) => {
+    const ErrorCtor = realmError;
     const setter = ObjectGetOwnPropertyDescriptor({
       set [prop](v) {
         try {
           impl(this, v);
         } catch (e) {
-          throw scrub(e);
+          throw scrub(e, ErrorCtor);
         }
       },
     }, prop).set;
-    return markNative(setter, `set ${prop}`);
+    return markNative(setter, native);
   };
 
   // ---- Events we hide from the page ---------------------------------------
@@ -127,39 +183,54 @@
 
   // ---- Per-realm patching ---------------------------------------------------
   // Visibility is the same for every frame in a tab, so one document is enough.
-  const topDocument = document;
   const topHiddenGet = ObjectGetOwnPropertyDescriptor(Document.prototype, 'hidden').get;
-  const isReallyHidden = () => R.apply(topHiddenGet, topDocument, []);
+  // False once this frame has loaded another page. Old elements can still call
+  // this script, but `top` then means the new page, which has its own script.
+  const ownDocumentProto = Document.prototype;
+  const isCurrent = () => {
+    try {
+      return apply(isPrototypeOf, ownDocumentProto, [apply(topDocumentGet, top, [])]);
+    } catch (_) {
+      return false; // cross-origin
+    }
+  };
+  const isReallyHidden = () => apply(topHiddenGet, apply(topDocumentGet, top, []), []);
 
   // document.open() removes every listener from the document and its window, so
   // ours go back right after it. Adding one that is still there does nothing.
   const listeners = new WeakMapCtor(); // window -> function that adds them
   const defaultViewGet = ObjectGetOwnPropertyDescriptor(Document.prototype, 'defaultView').get;
   const listenAgain = (openedDoc) => {
-    const win = R.apply(defaultViewGet, openedDoc, []);
+    const win = apply(defaultViewGet, openedDoc, []);
     if (win === null) return;
-    const listen = R.apply(wmGet, listeners, [win]);
+    const listen = apply(wmGet, listeners, [win]);
     if (listen) listen();
-    if (openedDoc === docRef) R.apply(addEL, docRef, [nonce, onState, true]);
+    if (win === top) listenToFocus();
   };
 
   const patchRealm = (win) => {
     let D;
-    if (R.apply(wsHas, patchedRealms, [win]) || R.apply(wsHas, crossOriginRealms, [win])) return;
+    if (apply(wsHas, crossOriginRealms, [win])) return;
     try {
       // Throws for cross-origin realms; those get their own content script.
       D = win.Document;
       if (!D) return;
     } catch (_) {
-      R.apply(wsAdd, crossOriginRealms, [win]);
+      apply(wsAdd, crossOriginRealms, [win]);
       return;
     }
-    R.apply(wsAdd, patchedRealms, [win]);
+    if (apply(wsHas, patchedRealms, [D])) return;
+    apply(wsAdd, patchedRealms, [D]);
+    apply(wsAdd, ownRealms, [D]);
 
     const FP = win.Function.prototype;
+    const nativeToString = FP.toString;
+    const ErrorCtor = win.Error;
+    realmFunctionProto = FP;
+    realmToString = nativeToString;
+    realmError = ErrorCtor;
     const DP = D.prototype;
     const EP = win.Event.prototype;
-    const nativeToString = FP.toString;
     const addEventListener = win.EventTarget.prototype.addEventListener;
     const stopImmediatePropagation = EP.stopImmediatePropagation;
     const typeGet = ObjectGetOwnPropertyDescriptor(EP, 'type').get;
@@ -169,30 +240,62 @@
     const pointerTypeGet = win.PointerEvent
       ? ObjectGetOwnPropertyDescriptor(win.PointerEvent.prototype, 'pointerType').get
       : null;
-    const PointerEventCtor = win.PointerEvent;
-    const MouseEventCtor = win.MouseEvent;
-    const FocusEventCtor = win.FocusEvent;
     const docGet = ObjectGetOwnPropertyDescriptor(win.Window.prototype, 'document')?.get ||
       ObjectGetOwnPropertyDescriptor(win, 'document').get;
     // Read live: a script-inserted iframe gets a new document in the same window.
-    const currentDoc = () => R.apply(docGet, win, []);
+    const currentDoc = () => apply(docGet, win, []);
 
     // -- Function.prototype.toString -----------------------------------------
     // Must be a real function named `toString` (not a Proxy) so that
     // otherRealm.Function.prototype.toString.call(ours) still mentions it.
     const fakeToString = {
       toString() {
-        if (R.apply(wmHas, fakes, [this])) return R.apply(wmGet, fakes, [this]);
+        if (apply(wmHas, fakes, [this])) return apply(wmGet, fakes, [this]);
         try {
-          return R.apply(nativeToString, this, []);
+          return apply(nativeToString, this, []);
         } catch (e) {
-          throw scrub(e);
+          throw scrub(e, ErrorCtor);
         }
       },
     }.toString;
-    markNative(fakeToString, 'toString');
+    markNative(fakeToString, nativeToString);
     const tsDesc = ObjectGetOwnPropertyDescriptor(FP, 'toString');
     ObjectDefineProperty(FP, 'toString', { ...tsDesc, value: fakeToString });
+
+    // -- Error stacks (Firefox) -----------------------------------------------
+    // Firefox reads stacks through a getter, so leave our frames out there. This
+    // also covers stacks that the page makes inside one of our callbacks.
+    if (!ownOrigin) {
+      const wrapStack = (proto) => {
+        const desc = ObjectGetOwnPropertyDescriptor(proto, 'stack');
+        if (!desc || !desc.get) return;
+        ObjectDefineProperty(proto, 'stack', {
+          ...desc,
+          get: makeGetter(desc.get, 'stack', (self) => {
+            const stack = apply(desc.get, self, []);
+            return typeof stack === 'string' ? cleanStack(stack) : stack;
+          }),
+        });
+      };
+      wrapStack(ErrorCtor.prototype);
+      const DEP = win.DOMException.prototype;
+      wrapStack(DEP);
+      each([['filename', 1], ['lineNumber', 2], ['columnNumber', 3]], (item) => {
+        const desc = ObjectGetOwnPropertyDescriptor(DEP, item[0]);
+        const stackDesc = ObjectGetOwnPropertyDescriptor(DEP, 'stack');
+        if (!desc || !desc.get || !stackDesc) return;
+        ObjectDefineProperty(DEP, item[0], {
+          ...desc,
+          get: makeGetter(desc.get, item[0], (self) => {
+            const real = apply(desc.get, self, []);
+            const place = firstPlace(apply(stackDesc.get, self, []));
+            // Firefox 140 always has column 0 here.
+            if (!place || real === 0) return real;
+            return item[1] === 1 ? place[1] : +place[item[1]];
+          }),
+        });
+      });
+    }
 
     // -- Document visibility / focus getters ---------------------------------
     const overrideGetter = (proto, prop, spoofValue) => {
@@ -201,8 +304,8 @@
       const nativeGet = desc.get;
       ObjectDefineProperty(proto, prop, {
         ...desc,
-        get: makeGetter(prop, (self) => {
-          const real = R.apply(nativeGet, self, []); // keeps "Illegal invocation" semantics
+        get: makeGetter(nativeGet, prop, (self) => {
+          const real = apply(nativeGet, self, []); // keeps "Illegal invocation" semantics
           return enabled ? spoofValue : real;
         }),
       });
@@ -219,8 +322,8 @@
     const nativeHasFocus = hasFocusDesc.value;
     ObjectDefineProperty(DP, 'hasFocus', {
       ...hasFocusDesc,
-      value: makeMethod('hasFocus', 0, (self, args) => {
-        const real = R.apply(nativeHasFocus, self, args);
+      value: makeMethod(nativeHasFocus, 'hasFocus', 0, (self, args) => {
+        const real = apply(nativeHasFocus, self, args);
         return enabled ? true : real;
       }),
     });
@@ -229,6 +332,7 @@
     // Capture listeners on window registered before any page script run first
     // for every event in the frame, so stopImmediatePropagation hides it from
     // addEventListener listeners and on* handlers alike.
+    let sawBlur = false; // the page got a window blur and waits for the focus
     let blurTimer = 0;
     let windowBlurred = false; // true between a swallowed window blur and focus
     let restoring = false; // set briefly after a swallowed window focus
@@ -237,10 +341,10 @@
     // `isTrusted` is [LegacyUnforgeable]: an own, non-configurable property on
     // every event instance, so reading it directly can't be spoofed by the page.
     const swallow = (e) => {
-      R.apply(stopImmediatePropagation, e, []);
+      apply(stopImmediatePropagation, e, []);
     };
     const listenAll = (types, fn) => {
-      for (let i = 0; i < types.length; i++) R.apply(addEventListener, win, [types[i], fn, true]);
+      for (let i = 0; i < types.length; i++) apply(addEventListener, win, [types[i], fn, true]);
     };
 
     const onVisibility = (e) => {
@@ -260,18 +364,18 @@
       try {
         d = win.top.document;
       } catch (_) { /* cross-origin top: only this frame can be checked */ }
-      return R.apply(nativeHasFocus, d, []);
+      return apply(nativeHasFocus, d, []);
     };
 
     const onFocus = (e) => {
       if (!e.isTrusted) return;
       const doc = currentDoc();
-      const type = R.apply(typeGet, e, []);
-      const target = R.apply(targetGet, e, []);
+      const type = apply(typeGet, e, []);
+      const target = apply(targetGet, e, []);
       const isWindowLevel = target === win || target === doc;
       let related = null;
       try {
-        if (e instanceof FocusEventCtor) related = R.apply(focusRelatedTargetGet, e, []);
+        related = apply(focusRelatedTargetGet, e, []);
       } catch (_) { /* ignore */ }
 
       if (type === 'blur' && isWindowLevel) {
@@ -280,12 +384,17 @@
         // Nor is a blur hidden while the tab is off: the page saw it, so it must
         // also see the focus that follows.
         windowBlurred = enabled && !pageHasFocus();
-        if (!windowBlurred) return;
+        if (!windowBlurred) {
+          sawBlur = true;
+          return;
+        }
         // Firefox reports no focus at all until the move is complete. Check
         // again after it, so at least the return is seen.
-        R.apply(topClearTimeout, top, [blurTimer]);
-        blurTimer = R.apply(topSetTimeout, top, [() => {
-          if (pageHasFocus()) windowBlurred = false;
+        apply(topClearTimeout, top, [blurTimer]);
+        blurTimer = apply(topSetTimeout, top, [() => {
+          if (!pageHasFocus()) return;
+          windowBlurred = false;
+          sawBlur = true;
         }, 0]);
         swallow(e);
         return;
@@ -293,11 +402,17 @@
       if (type === 'focus' && isWindowLevel) {
         // Back from the page's own iframe. Firefox sends this event to the
         // document and then to the window, so `restoring` covers the second.
-        if (!windowBlurred && !restoring) return;
+        // The top page gets a focus only after a blur that it saw. A frame can
+        // also get its first focus from its parent.
+        const isExpected = sawBlur || (win !== win.top && !windowBlurred && !restoring);
+        apply(topClearTimeout, top, [restoreTimer]);
+        restoreTimer = apply(topSetTimeout, top, [() => {
+          restoring = false;
+          if (isExpected) sawBlur = false;
+        }, 0]);
+        if (isExpected) return;
         windowBlurred = false;
         restoring = true;
-        R.apply(topClearTimeout, top, [restoreTimer]);
-        restoreTimer = R.apply(topSetTimeout, top, [() => { restoring = false; }, 0]);
         if (enabled) swallow(e);
         return;
       }
@@ -318,19 +433,25 @@
     // events from touch/pen are left alone since they always end this way.
     const onPointer = (e) => {
       if (!enabled || !e.isTrusted) return;
-      if (PointerEventCtor && e instanceof PointerEventCtor && R.apply(pointerTypeGet, e, []) !== 'mouse') return;
-      if (!(e instanceof MouseEventCtor)) return;
-      if (R.apply(relatedTargetGet, e, []) === null) swallow(e);
+      if (apply(strIncludes, apply(typeGet, e, []), ['pointer']) && apply(pointerTypeGet, e, []) !== 'mouse') return;
+      if (apply(relatedTargetGet, e, []) === null) swallow(e);
     };
 
+    // An empty iframe fires `load` while it's being inserted, before the
+    // insertion call returns. Patch it before the page's handler runs.
+    const onLoad = () => patchChildren();
+
     const listen = () => {
+      if (!apply(isPrototypeOf, DP, [currentDoc()])) return; // another page now
+      sawBlur = false; // a new document hasn't seen anything yet
+      listenAll(['load'], onLoad);
       listenAll(VISIBILITY_EVENTS, onVisibility);
       listenAll(LIFECYCLE_EVENTS, onLifecycle);
       listenAll(FOCUS_EVENTS, onFocus);
       listenAll(POINTER_EVENTS, onPointer);
     };
     listen();
-    R.apply(wmSet, listeners, [win, listen]);
+    apply(wmSet, listeners, [win, listen]);
 
     // -- requestAnimationFrame shim -------------------------------------------
     // Browsers stop rAF in hidden tabs. The page's own callback always goes to
@@ -340,64 +461,206 @@
     // is already waiting when Focus turns on isn't lost.
     const nativeRAF = win.requestAnimationFrame;
     const nativeCAF = win.cancelAnimationFrame;
-    const reportError = typeof win.reportError === 'function' ? win.reportError : null;
     const realmPerformance = win.performance;
-    const rafDesc = ObjectGetOwnPropertyDescriptor(win, 'requestAnimationFrame');
-    const cafDesc = ObjectGetOwnPropertyDescriptor(win, 'cancelAnimationFrame');
-    if (typeof nativeRAF === 'function' && typeof nativeCAF === 'function' && rafDesc && cafDesc) {
-      const pending = new MapCtor();
+    if (typeof nativeRAF === 'function' && typeof nativeCAF === 'function') {
+      const timeOrigin = realmPerformance.timeOrigin;
+      const pending = new MapCtor(); // native id -> { cb, legacy, doc }
       // A native frame runs everything requested before it. This marker is
       // requested ahead of those callbacks, so it empties `pending` first.
       let markerQueued = false;
       const marker = () => {
         markerQueued = false;
-        R.apply(mapClear, pending, []);
+        apply(mapClear, pending, []);
       };
-      // Forget removed iframes, so their windows can be freed.
-      realms = R.apply(arrFilter, realms, [(r) => !r.win.closed]);
-      R.apply(arrPush, realms, [{
-        win,
-        hasPending: () => R.apply(mapSizeGet, pending, []) > 0,
-        flush: () => {
-          const ts = R.apply(perfNow, realmPerformance, []);
-          const ids = [];
-          R.apply(mapForEach, pending, [(cb, id) => { R.apply(arrPush, ids, [id]); }]);
-          for (let i = 0; i < ids.length; i++) {
-            // A callback may cancel another one due in the same frame.
-            if (!R.apply(mapHas, pending, [ids[i]])) continue;
-            const cb = R.apply(mapGet, pending, [ids[i]]);
-            R.apply(mapDelete, pending, [ids[i]]);
-            R.apply(nativeCAF, win, [ids[i]]);
-            try {
-              R.apply(cb, undefined, [ts]);
-            } catch (err) {
-              if (reportError) R.apply(reportError, win, [err]);
-              else R.apply(topSetTimeout, top, [() => { throw err; }, 0]);
-            }
-          }
+      // False once the iframe is removed or has loaded another page.
+      const isAlive = () => {
+        try {
+          return !win.closed && apply(isPrototypeOf, DP, [currentDoc()]);
+        } catch (_) {
+          return false;
+        }
+      };
+      realms = apply(arrFilter, realms, [(r) => r.isAlive()]);
+      apply(arrPush, realms, [{
+        isAlive,
+        hasPending: () => apply(mapSizeGet, pending, []) > 0,
+        // Adds this frame's callbacks to `jobs`. A job returns the callback, or
+        // null if it no longer has to run.
+        collect: (jobs) => {
+          const ts = apply(perfNow, realmPerformance, []);
+          apply(mapForEach, pending, [(entry, id) => {
+            apply(arrPush, jobs, [() => {
+              // A callback may cancel another one due in the same frame.
+              if (!apply(mapHas, pending, [id]) || !isAlive()) return null;
+              apply(mapDelete, pending, [id]);
+              // A new page in the same window drops the frames of the old one.
+              if (entry.doc !== currentDoc()) return null;
+              apply(nativeCAF, win, [id]);
+              try {
+                return apply(bind, entry.cb, [undefined, entry.legacy ? timeOrigin + ts : ts]);
+              } catch (_) {
+                return entry.cb; // e.g. a revoked proxy; the browser reports it
+              }
+            }]);
+          }]);
         },
       }]);
 
-      ObjectDefineProperty(win, 'requestAnimationFrame', {
-        ...rafDesc,
-        value: makeMethod('requestAnimationFrame', 1, (self, args) => {
-          const cb = args[0];
-          if (typeof cb !== 'function') return R.apply(nativeRAF, win, args);
-          if (!markerQueued) {
-            markerQueued = true;
-            R.apply(nativeRAF, win, [marker]);
-          }
-          const id = R.apply(nativeRAF, win, args);
-          R.apply(mapSet, pending, [id, cb]);
-          kickTicker();
-          return id;
+      const wrapRequest = (name, legacy) => {
+        const desc = ObjectGetOwnPropertyDescriptor(win, name);
+        if (!desc || typeof desc.value !== 'function') return;
+        const nativeFn = desc.value;
+        ObjectDefineProperty(win, name, {
+          ...desc,
+          value: makeMethod(nativeFn, name, 1, (self, args) => {
+            const cb = args[0];
+            // Wrong receivers and arguments get the browser's own error.
+            if (typeof cb !== 'function' || (self !== undefined && self !== null && self !== win)) {
+              return apply(nativeFn, self, args);
+            }
+            if (!markerQueued) {
+              markerQueued = true;
+              apply(nativeRAF, win, [marker]);
+            }
+            const id = apply(nativeFn, win, args);
+            apply(mapSet, pending, [id, { cb, legacy, doc: currentDoc() }]);
+            kickTicker();
+            return id;
+          }),
+        });
+      };
+      const wrapCancel = (name) => {
+        const desc = ObjectGetOwnPropertyDescriptor(win, name);
+        if (!desc || typeof desc.value !== 'function') return;
+        const nativeFn = desc.value;
+        ObjectDefineProperty(win, name, {
+          ...desc,
+          value: makeMethod(nativeFn, name, 1, (self, args) => {
+            const result = apply(nativeFn, self, args);
+            apply(mapDelete, pending, [args[0] >>> 0]);
+            return result;
+          }),
+        });
+      };
+      wrapRequest('requestAnimationFrame', false);
+      wrapRequest('webkitRequestAnimationFrame', true);
+      wrapCancel('cancelAnimationFrame');
+      wrapCancel('webkitCancelAnimationFrame');
+    }
+
+    // -- Performance timeline (Chrome) ----------------------------------------
+    // Chrome logs each visibility change as a `visibility-state` entry. While
+    // Focus is on, only the first one is listed, and it says "visible".
+    if (win.VisibilityStateEntry) {
+      const PEP = win.PerformanceEntry.prototype;
+      const LP = win.PerformanceObserverEntryList.prototype;
+      const PO = win.PerformanceObserver;
+      const VISIBILITY = 'visibility-state';
+      const entryTypeGet = ObjectGetOwnPropertyDescriptor(PEP, 'entryType').get;
+      const startTimeGet = ObjectGetOwnPropertyDescriptor(PEP, 'startTime').get;
+      const nameDesc = ObjectGetOwnPropertyDescriptor(PEP, 'name');
+      const toJSONDesc = ObjectGetOwnPropertyDescriptor(PEP, 'toJSON');
+      const filterNative = win.Array.prototype.filter;
+      const isVisibility = (entry) => apply(entryTypeGet, entry, []) === VISIBILITY;
+      const isShown = (entry) => !isVisibility(entry) || apply(startTimeGet, entry, []) === 0;
+      const clean = (list) => (enabled ? apply(filterNative, list, [isShown]) : list);
+
+      ObjectDefineProperty(PEP, 'name', {
+        ...nameDesc,
+        get: makeGetter(nameDesc.get, 'name', (self) => {
+          const real = apply(nameDesc.get, self, []);
+          return enabled && isVisibility(self) ? 'visible' : real;
         }),
       });
-      ObjectDefineProperty(win, 'cancelAnimationFrame', {
-        ...cafDesc,
-        value: makeMethod('cancelAnimationFrame', 1, (self, args) => {
-          if (args.length > 0) R.apply(mapDelete, pending, [+args[0]]);
-          return R.apply(nativeCAF, win, args);
+      ObjectDefineProperty(PEP, 'toJSON', {
+        ...toJSONDesc,
+        value: makeMethod(toJSONDesc.value, 'toJSON', 0, (self, args) => {
+          const json = apply(toJSONDesc.value, self, args);
+          if (enabled && isVisibility(self)) json.name = 'visible';
+          return json;
+        }),
+      });
+      const wrapList = (proto, name) => {
+        const desc = ObjectGetOwnPropertyDescriptor(proto, name);
+        ObjectDefineProperty(proto, name, {
+          ...desc,
+          value: makeMethod(desc.value, name, desc.value.length, (self, args) => {
+            const list = apply(desc.value, self, args);
+            // Asking by name must agree with the names that the page sees.
+            if (enabled && name === 'getEntriesByName' && (args[0] === 'visible' || args[0] === 'hidden')) {
+              const all = apply(getEntries[proto === LP ? 1 : 0], self, []);
+              return apply(filterNative, all, [(e) => isShown(e)
+                && (isVisibility(e) ? 'visible' : apply(nameDesc.get, e, [])) === args[0]
+                && (args[1] === undefined || apply(entryTypeGet, e, []) === args[1])]);
+            }
+            return clean(list);
+          }),
+        });
+      };
+      const getEntries = [win.Performance.prototype.getEntries, LP.getEntries];
+      each(['getEntries', 'getEntriesByType', 'getEntriesByName'], (name) => {
+        wrapList(win.Performance.prototype, name);
+        wrapList(LP, name);
+      });
+
+      // An observer for this type would still be called on each change. Give it
+      // a helper observer that drops those calls. All others stay untouched.
+      const callbacks = new WeakMapCtor(); // observer -> page callback
+      const helpers = new WeakMapCtor(); // observer -> helper observer
+      const construct = Reflect.construct;
+      const method = (name) => ObjectGetOwnPropertyDescriptor(PO.prototype, name);
+      const observeDesc = method('observe');
+      const disconnectDesc = method('disconnect');
+      const takeDesc = method('takeRecords');
+      const listEntries = getEntries[1];
+      const PatchedPO = new ProxyCtor(PO, {
+        construct(target, args, newTarget) {
+          try {
+            const observer = construct(target, args, newTarget);
+            apply(wmSet, callbacks, [observer, args[0]]);
+            return observer;
+          } catch (e) {
+            throw scrub(e, ErrorCtor);
+          }
+        },
+      });
+      apply(wmSet, fakes, [PatchedPO, apply(nativeToString, PO, [])]);
+      ObjectDefineProperty(PO.prototype, 'constructor', {
+        ...ObjectGetOwnPropertyDescriptor(PO.prototype, 'constructor'), value: PatchedPO,
+      });
+      ObjectDefineProperty(win, 'PerformanceObserver', {
+        ...ObjectGetOwnPropertyDescriptor(win, 'PerformanceObserver'), value: PatchedPO,
+      });
+      ObjectDefineProperty(PO.prototype, 'observe', {
+        ...observeDesc,
+        value: makeMethod(observeDesc.value, 'observe', observeDesc.value.length, (self, args) => {
+          const cb = apply(wmGet, callbacks, [self]);
+          const options = args[0];
+          if (!cb || !options || options.type !== VISIBILITY) return apply(observeDesc.value, self, args);
+          let helper = apply(wmGet, helpers, [self]);
+          if (!helper) {
+            helper = new PO((list, _, options) => {
+              const shown = apply(filterNative, apply(listEntries, list, []), [isShown]);
+              if (!enabled || shown.length > 0) apply(cb, self, [list, self, options]);
+            });
+            apply(wmSet, helpers, [self, helper]);
+          }
+          return apply(observeDesc.value, helper, args);
+        }),
+      });
+      ObjectDefineProperty(PO.prototype, 'disconnect', {
+        ...disconnectDesc,
+        value: makeMethod(disconnectDesc.value, 'disconnect', 0, (self, args) => {
+          const helper = apply(wmGet, helpers, [self]);
+          if (helper) apply(disconnectDesc.value, helper, []);
+          return apply(disconnectDesc.value, self, args);
+        }),
+      });
+      ObjectDefineProperty(PO.prototype, 'takeRecords', {
+        ...takeDesc,
+        value: makeMethod(takeDesc.value, 'takeRecords', 0, (self, args) => {
+          const helper = apply(wmGet, helpers, [self]);
+          return clean(apply(takeDesc.value, helper || self, args));
         }),
       });
     }
@@ -408,9 +671,10 @@
     // insertion path.
     const lengthGet = ObjectGetOwnPropertyDescriptor(win, 'length')?.get;
     const patchChildren = () => {
+      if (!isCurrent()) return;
       let n = 0;
       try {
-        n = lengthGet ? R.apply(lengthGet, win, []) : 0;
+        n = lengthGet ? apply(lengthGet, win, []) : 0;
       } catch (_) {
         return;
       }
@@ -427,22 +691,59 @@
       const nativeFn = desc.value;
       ObjectDefineProperty(proto, name, {
         ...desc,
-        value: makeMethod(name, nativeFn.length, (self, args) => {
-          const result = R.apply(nativeFn, self, args);
+        value: makeMethod(nativeFn, name, nativeFn.length, (self, args) => {
+          const result = apply(nativeFn, self, args);
           patchChildren();
           return result;
         }),
       });
     };
-    const wrapOpen = (name) => {
+    const readyStateGet = ObjectGetOwnPropertyDescriptor(DP, 'readyState').get;
+    const { implementation } = currentDoc();
+    const createHTMLDocument = win.DOMImplementation.prototype.createHTMLDocument;
+    const { trustedTypes } = win;
+    const isHTML = trustedTypes && trustedTypes.isHTML;
+    const isTrustedHTML = (value) => !!trustedTypes && apply(isHTML, trustedTypes, [value]);
+    // For `write`, `opens` is true: the document is opened first, as the browser
+    // does itself, so our listeners are back before the new content runs.
+    const wrapOpen = (name, opens) => {
       const desc = ObjectGetOwnPropertyDescriptor(DP, name);
       const nativeFn = desc.value;
       ObjectDefineProperty(DP, name, {
         ...desc,
-        value: makeMethod(name, nativeFn.length, (self, args) => {
-          const result = R.apply(nativeFn, self, args);
+        value: makeMethod(nativeFn, name, nativeFn.length, (self, args) => {
+          if (opens && apply(readyStateGet, self, []) !== 'loading') {
+            for (let i = 0; i < args.length; i++) {
+              if (typeof args[i] !== 'string' && !isTrustedHTML(args[i])) args[i] = `${args[i]}`;
+            }
+            // Trusted Types can refuse the text, and then the page must stay as
+            // it is. A document without a window checks it and writes nothing.
+            // (Chrome then doesn't send the page its violation event.)
+            if (trustedTypes) apply(nativeFn, apply(createHTMLDocument, implementation, ['']), args);
+            apply(nativeFn, self, []); // opens the document and writes nothing
+            listenAgain(self);
+          }
+          const result = apply(nativeFn, self, args);
           listenAgain(self);
           patchChildren();
+          return result;
+        }),
+      });
+    };
+    // Catches what the insertion wrappers can't: shadow roots, custom element
+    // callbacks, execCommand and so on.
+    const wrapFrameGetter = (proto, prop) => {
+      const desc = proto && ObjectGetOwnPropertyDescriptor(proto, prop);
+      if (!desc || !desc.get) return;
+      ObjectDefineProperty(proto, prop, {
+        ...desc,
+        get: makeGetter(desc.get, prop, (self) => {
+          const result = apply(desc.get, self, []);
+          if (result !== null) {
+            try {
+              patchFrame(prop === 'contentDocument' ? apply(defaultViewGet, result, []) : result);
+            } catch (_) { /* cross-origin */ }
+          }
           return result;
         }),
       });
@@ -453,8 +754,8 @@
       const nativeSet = desc.set;
       ObjectDefineProperty(proto, prop, {
         ...desc,
-        set: makeSetter(prop, (self, v) => {
-          R.apply(nativeSet, self, [v]);
+        set: makeSetter(nativeSet, prop, (self, v) => {
+          apply(nativeSet, self, [v]);
           patchChildren();
         }),
       });
@@ -469,90 +770,84 @@
     };
     wrapAll(NodeP, ['appendChild', 'insertBefore', 'replaceChild']);
     wrapAll(ElP, ['append', 'prepend', 'replaceChildren', 'before', 'after', 'replaceWith',
-      'insertAdjacentElement', 'insertAdjacentHTML', 'setHTMLUnsafe']);
+      'insertAdjacentElement', 'insertAdjacentHTML', 'setHTMLUnsafe', 'moveBefore']);
     wrapAll(DP, ['append', 'prepend', 'replaceChildren']);
-    wrapOpen('open');
-    // These open the document first if it has finished loading.
-    wrapOpen('write');
-    wrapOpen('writeln');
+    wrapOpen('open', false);
+    wrapOpen('write', true);
+    wrapOpen('writeln', true);
     wrapAll(DFP, ['append', 'prepend', 'replaceChildren']);
     wrapAll(CDP, ['before', 'after', 'replaceWith']);
     wrapSetter(ElP, 'innerHTML');
     wrapSetter(ElP, 'outerHTML');
     if (win.ShadowRoot) wrapSetter(win.ShadowRoot.prototype, 'innerHTML');
+    each(['HTMLIFrameElement', 'HTMLFrameElement', 'HTMLObjectElement'], (name) => {
+      const proto = win[name] && win[name].prototype;
+      wrapFrameGetter(proto, 'contentWindow');
+      wrapFrameGetter(proto, 'contentDocument');
+    });
     if (win.Range) wrapInsertion(win.Range.prototype, 'insertNode');
 
     // Realms that already exist (e.g. frames created before us) also get patched.
     patchChildren();
   };
 
-  // ---- Unthrottled tick source for the rAF shim -----------------------------
-  // Dedicated-worker timers aren't subject to background-tab throttling, so a
-  // tiny blob worker gives ~60 Hz ticks. Falls back to setTimeout if the page
-  // CSP blocks blob workers.
-  let worker = null;
-  let workerFailed = false;
+  // ---- Clock for the rAF shim ------------------------------------------------
+  // The browser slows every timer in a hidden tab, workers included. It doesn't
+  // slow the extension's background script, so each frame asks it for the next
+  // tick. Asking one at a time keeps ticks from piling up on a busy page.
   let tickerRunning = false;
-  let fallbackTimer = 0;
+  let clockFailed = false; // no background, e.g. the extension was updated
+  let tickTimer = 0;
+  let waiting = false; // a tick was requested and hasn't come
 
   const anyRealmNeedsTicks = () => {
     if (!enabled || !isReallyHidden()) return false;
     for (let i = 0; i < realms.length; i++) {
-      const r = realms[i];
-      if (r.hasPending()) return true;
+      if (realms[i].hasPending() && realms[i].isAlive()) return true;
     }
     return false;
   };
 
+  const requestTick = () => {
+    waiting = true;
+    // Also the safety net if the answer never comes.
+    tickTimer = apply(topSetTimeout, top, [onTick, clockFailed ? 16 : 1000]);
+    if (!clockFailed) send('tick');
+  };
+
   const onTick = () => {
+    waiting = false;
+    apply(topClearTimeout, top, [tickTimer]);
     if (!anyRealmNeedsTicks()) {
       stopTicker();
       return;
     }
-    const batch = realms; // a callback may add an iframe and replace `realms`
-    for (let i = 0; i < batch.length; i++) {
-      if (batch[i].hasPending()) batch[i].flush();
-    }
-  };
-
-  const fallbackLoop = () => {
-    fallbackTimer = R.apply(topSetTimeout, top, [() => {
-      if (!tickerRunning) return;
-      onTick();
-      if (tickerRunning) fallbackLoop();
-    }, 16]);
-  };
-
-  const startWorker = () => {
-    if (worker || workerFailed) return !!worker;
-    if (!WorkerCtor) {
-      workerFailed = true;
-      return false;
-    }
-    try {
-      const src = 'let t=0;onmessage=e=>{clearInterval(t);t=0;if(e.data)t=setInterval(()=>postMessage(0),16)}';
-      const url = R.apply(createObjectURL, URL, [new BlobCtor([src], { type: 'text/javascript' })]);
-      worker = new WorkerCtor(url);
-      R.apply(revokeObjectURL, URL, [url]);
-      worker.onmessage = onTick;
-      worker.onerror = () => {
-        workerFailed = true;
-        worker = null;
-        if (tickerRunning) fallbackLoop();
-      };
-      return true;
-    } catch (_) {
-      workerFailed = true;
-      worker = null;
-      return false;
-    }
+    const jobs = [];
+    for (let i = 0; i < realms.length; i++) realms[i].collect(jobs);
+    // The browser runs each callback as its own microtask, with none of our code
+    // below it. So the page can't see our tick in `window.event` or our frames in
+    // a stack trace, and the browser reports errors as usual. `settle` lets the
+    // promises of one callback finish before the next callback.
+    let next = 0;
+    const queue = (fn) => apply(topQueueMicrotask, top, [fn]);
+    const step = () => {
+      while (next < jobs.length) {
+        const cb = jobs[next++]();
+        if (cb === null) continue;
+        queue(cb);
+        queue(settle);
+        return;
+      }
+      if (tickerRunning) requestTick();
+    };
+    const settle = () => queue(step);
+    step();
   };
 
   const stopTicker = () => {
-    if (!tickerRunning) return;
     tickerRunning = false;
-    if (worker) R.apply(workerPostMessage, worker, [0]);
-    R.apply(topClearTimeout, top, [fallbackTimer]);
+    waiting = false;
+    apply(topClearTimeout, top, [tickTimer]);
   };
 
   // Called whenever something may need ticks (rAF while hidden, visibility
@@ -560,30 +855,56 @@
   function kickTicker() {
     if (tickerRunning || !anyRealmNeedsTicks()) return;
     tickerRunning = true;
-    if (startWorker()) R.apply(workerPostMessage, worker, [1]);
-    else fallbackLoop();
+    requestTick();
   }
 
   // ---- Bridge handshake -----------------------------------------------------
   // Both content scripts run at document_start before page scripts, in either
   // order. Each announces itself; whoever runs second completes the handshake,
   // after which all messages use a random event name the page can't guess.
-  const docRef = document;
-  const addEL = EventTarget.prototype.addEventListener;
-  const removeEL = EventTarget.prototype.removeEventListener;
-  const dispatch = EventTarget.prototype.dispatchEvent;
-  const CustomEventCtor = CustomEvent;
-  const detailGet = ObjectGetOwnPropertyDescriptor(CustomEvent.prototype, 'detail').get;
+  const prefix = ownOrigin || 'focus-ext';
+  const MAIN_READY = `${prefix}/main-ready`;
+  const BRIDGE_READY = `${prefix}/bridge-ready`;
+  // Event name between Focus scripts of different frames. Firefox learns it from
+  // the bridge, which runs first there.
+  let JOIN = ownOrigin && `${ownOrigin}/join`;
+  let connected = false; // the bridge has answered
 
   let nonce = 'focus-';
   for (let i = 0; i < 4; i++) {
-    nonce += R.apply(numToString, (mathRandom() * 2 ** 52) >>> 0, [36]);
+    nonce += apply(numToString, (mathRandom() * 2 ** 52) >>> 0, [36]);
+  }
+
+  const currentTopDoc = () => apply(topDocumentGet, top, []);
+  const emit = (target, type, detail) => apply(dispatch, target, [new CustomEventCtor(type, { detail })]);
+  function send(message) {
+    emit(currentTopDoc(), nonce, message);
   }
 
   const onState = (e) => {
-    // Handshake done: stop answering, so the page can't learn the channel.
-    R.apply(removeEL, docRef, ['focus-ext:bridge-ready', onBridgeReady, true]);
-    const d = R.apply(detailGet, e, []);
+    const d = apply(detailGet, e, []);
+    if (d === 'tick') return; // our own request
+    if (d === 'tock') {
+      // Ignore a late answer: its frame already ran.
+      if (tickerRunning && waiting) onTick();
+      return;
+    }
+    if (d === 'no-clock') {
+      clockFailed = true;
+      if (tickerRunning && waiting) {
+        apply(topClearTimeout, top, [tickTimer]);
+        requestTick();
+      }
+      return;
+    }
+    if (!connected) {
+      // Handshake done: stop answering, so the page can't learn the channel.
+      connected = true;
+      apply(removeEL, currentTopDoc(), [BRIDGE_READY, onBridgeReady, true]);
+      JOIN = `${apply(strSlice, d, [1])}/join`;
+      listenToFocus();
+      return;
+    }
     if (d === 'on') enabled = true;
     else if (d === 'off') {
       enabled = false;
@@ -591,17 +912,99 @@
     }
     if (enabled) kickTicker();
   };
-  R.apply(addEL, docRef, [nonce, onState, true]);
 
-  const announce = () => {
-    R.apply(dispatch, docRef, [new CustomEventCtor('focus-ext:main-ready', { detail: nonce })]);
-  };
+  const announce = () => emit(currentTopDoc(), MAIN_READY, nonce);
   const onBridgeReady = () => {
-    R.apply(removeEL, docRef, ['focus-ext:bridge-ready', onBridgeReady, true]);
+    apply(removeEL, currentTopDoc(), [BRIDGE_READY, onBridgeReady, true]);
     announce();
   };
-  R.apply(addEL, docRef, ['focus-ext:bridge-ready', onBridgeReady, true]);
+  // ---- Other Focus scripts in the same page ----------------------------------
+  // Each frame runs this script, and scripts of same-origin frames can reach
+  // each other's functions. They share `fakes` and `patchedRealms`, so a function
+  // from one frame looks native in all of them, and each realm is patched once.
+  const onJoin = (e) => {
+    const request = apply(detailGet, e, []);
+    if (request.frame) {
+      request.done = true;
+      patchRealm(request.frame);
+      return;
+    }
+    if (request.fakes) return; // answered
+    request.fakes = fakes;
+    request.patchedRealms = patchedRealms;
+    request.enabled = enabled;
+    if (request.win === top) {
+      // This script again in the same window: Firefox runs it in open tabs when
+      // the extension is updated. Our listeners come first, so this copy stays
+      // and takes over the new copy's channel.
+      request.same = true;
+      apply(removeEL, currentTopDoc(), [nonce, onState, true]);
+      ({ nonce, connected } = request);
+      enabled = false; // the new bridge tells us
+      clockFailed = false;
+      stopTicker();
+      listenToFocus();
+      if (!connected) apply(addEL, currentTopDoc(), [BRIDGE_READY, onBridgeReady, true]);
+      return;
+    }
+    request.covered = apply(wsHas, ownRealms, [request.Document]);
+    if (request.covered) {
+      const listen = apply(wmGet, listeners, [request.win]);
+      if (listen) listen();
+    }
+  };
+  // Patches die with the script that made them, so only a frame above `win` may
+  // patch it. A page can reach other frames too, e.g. one that a widget's iframe
+  // added to the main page. Then the nearest script above that frame does it.
+  function patchFrame(win) {
+    const request = { frame: win, done: false };
+    for (let w = win; w !== w.parent && !request.done;) {
+      w = w.parent;
+      if (w === top && isCurrent()) {
+        patchRealm(win);
+        return;
+      }
+      if (JOIN) emit(w, JOIN, request);
+    }
+  }
+  function listenToFocus() {
+    apply(addEL, currentTopDoc(), [nonce, onState, true]);
+    if (JOIN) apply(addEL, top, [JOIN, onJoin, true]);
+  }
 
-  patchRealm(top);
+  const join = () => {
+    const noAnswer = { fakes: null, enabled: false, covered: false, same: false };
+    if (!JOIN) return noAnswer;
+    const request = { win: top, Document, nonce, connected, fakes: null, enabled: false, covered: false, same: false };
+    const ask = (win) => {
+      try {
+        emit(win, JOIN, request);
+      } catch (_) { /* cross-origin */ }
+      return request.fakes !== null;
+    };
+    if (ask(top)) return request;
+    for (let w = top; w !== w.parent;) {
+      w = w.parent;
+      if (ask(w)) return request;
+    }
+    if (top.opener && ask(top.opener)) request.enabled = false; // another tab
+    return request;
+  };
+
+  // Connect first: the answer brings the JOIN name in Firefox.
+  apply(addEL, currentTopDoc(), [nonce, onState, true]);
+  apply(addEL, currentTopDoc(), [BRIDGE_READY, onBridgeReady, true]);
   announce();
+  if (JOIN) apply(removeEL, top, [JOIN, onJoin, true]); // don't answer ourselves
+  const joined = join();
+  if (joined.same) {
+    apply(removeEL, currentTopDoc(), [nonce, onState, true]);
+    apply(removeEL, currentTopDoc(), [BRIDGE_READY, onBridgeReady, true]);
+    return;
+  }
+  listenToFocus();
+  if (joined.fakes) ({ fakes, patchedRealms } = joined);
+  // A new iframe has the tab's state at once, without waiting for the background.
+  enabled = joined.enabled;
+  if (!joined.covered) patchRealm(top);
 })();

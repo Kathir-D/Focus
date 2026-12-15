@@ -1,13 +1,13 @@
 {
   "name": "focus-always-active",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Browser extension (Chrome + Firefox) that keeps chosen tabs looking visible and focused.",
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
     "lint": "npm run build && web-ext lint --source-dir dist/firefox --self-hosted",
-    "test": "npm run build && node --test test/*.test.mjs",
+    "test": "npm run build && node --test --test-timeout=300000 test/*.test.mjs",
     "test:live": "npm run build && node test/live-site.mjs chrome",
     "package": "npm run build && web-ext build --source-dir dist/firefox --artifacts-dir dist/artifacts --overwrite-dest && cd dist/chrome && zip -qr ../artifacts/focus-chrome.zip ."
   },

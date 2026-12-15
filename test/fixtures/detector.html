@@ -66,9 +66,9 @@ window.runDetector = function (expectSpoof) {
     // The extension's handshake must not answer the page.
     let answered = false;
     const spy = () => { answered = true; };
-    document.addEventListener('focus-ext:main-ready', spy);
-    document.dispatchEvent(new CustomEvent('focus-ext:bridge-ready'));
-    document.removeEventListener('focus-ext:main-ready', spy);
+    document.addEventListener('focus-ext/main-ready', spy);
+    document.dispatchEvent(new CustomEvent('focus-ext/bridge-ready'));
+    document.removeEventListener('focus-ext/main-ready', spy);
     if (answered) codes.push('handshake.leak');
     if (Object.getOwnPropertyNames(window).some((n) => /focus-ext|^focus-/.test(n))) codes.push('global.leak');
     // innerHTML-created iframe realm must be patched too.
