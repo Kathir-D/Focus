@@ -44,7 +44,7 @@
   const fakes = new WeakMapCtor(); // fake function -> native-looking source
   const patchedRealms = new WeakSetCtor();
   const crossOriginRealms = new WeakSetCtor();
-  const realms = []; // per-realm state for the rAF ticker
+  let realms = []; // per-realm state for the rAF ticker
   let enabled = false;
 
   // Our own script URL prefix, so we can scrub our frames from error stacks.
@@ -126,6 +126,11 @@
   ];
 
   // ---- Per-realm patching ---------------------------------------------------
+  // Visibility is the same for every frame in a tab, so one document is enough.
+  const topDocument = document;
+  const topHiddenGet = ObjectGetOwnPropertyDescriptor(Document.prototype, 'hidden').get;
+  const isReallyHidden = () => R.apply(topHiddenGet, topDocument, []);
+
   const patchRealm = (win) => {
     let D;
     if (R.apply(wsHas, patchedRealms, [win]) || R.apply(wsHas, crossOriginRealms, [win])) return;
@@ -157,7 +162,8 @@
     const FocusEventCtor = win.FocusEvent;
     const docGet = ObjectGetOwnPropertyDescriptor(win.Window.prototype, 'document')?.get ||
       ObjectGetOwnPropertyDescriptor(win, 'document').get;
-    const doc = R.apply(docGet, win, []);
+    // Read live: a script-inserted iframe gets a new document in the same window.
+    const currentDoc = () => R.apply(docGet, win, []);
 
     // -- Function.prototype.toString -----------------------------------------
     // Must be a real function named `toString` (not a Proxy) so that
@@ -177,9 +183,6 @@
     ObjectDefineProperty(FP, 'toString', { ...tsDesc, value: fakeToString });
 
     // -- Document visibility / focus getters ---------------------------------
-    const nativeHiddenGet = ObjectGetOwnPropertyDescriptor(DP, 'hidden')?.get;
-    const isReallyHidden = () => (nativeHiddenGet ? R.apply(nativeHiddenGet, doc, []) : false);
-
     const overrideGetter = (proto, prop, spoofValue) => {
       const desc = ObjectGetOwnPropertyDescriptor(proto, prop);
       if (!desc || !desc.get) return;
@@ -214,6 +217,7 @@
     // Capture listeners on window registered before any page script run first
     // for every event in the frame, so stopImmediatePropagation hides it from
     // addEventListener listeners and on* handlers alike.
+    let blurTimer = 0;
     let windowBlurred = false; // true between a swallowed window blur and focus
     let restoring = false; // set briefly after a swallowed window focus
     let restoreTimer = 0;
@@ -239,8 +243,19 @@
     };
     listenAll(LIFECYCLE_EVENTS, onLifecycle);
 
+    // True while the user is anywhere in this page: the outermost same-origin
+    // document has focus, or one of its iframes does.
+    const pageHasFocus = () => {
+      let d = currentDoc();
+      try {
+        d = win.top.document;
+      } catch (_) { /* cross-origin top: only this frame can be checked */ }
+      return R.apply(nativeHasFocus, d, []);
+    };
+
     const onFocus = (e) => {
       if (!e.isTrusted) return;
+      const doc = currentDoc();
       const type = R.apply(typeGet, e, []);
       const target = R.apply(targetGet, e, []);
       const isWindowLevel = target === win || target === doc;
@@ -250,10 +265,16 @@
       } catch (_) { /* ignore */ }
 
       if (type === 'blur' && isWindowLevel) {
-        // Focus moving into one of the page's own iframes keeps the document
-        // focused; that isn't leaving, so the page sees it as usual.
-        if (R.apply(nativeHasFocus, doc, [])) return;
+        // Focus moving between the page and its own iframes isn't leaving, so
+        // the page sees it as usual.
+        if (pageHasFocus()) return;
         windowBlurred = true;
+        // Firefox reports no focus at all until the move is complete. Check
+        // again after it, so at least the return is seen.
+        R.apply(topClearTimeout, top, [blurTimer]);
+        blurTimer = R.apply(topSetTimeout, top, [() => {
+          if (pageHasFocus()) windowBlurred = false;
+        }, 0]);
         if (enabled) swallow(e);
         return;
       }
@@ -272,7 +293,7 @@
       // Element-level blur/focusout caused by the window losing system focus:
       // the document no longer has focus at the moment they fire.
       if (type === 'blur' || type === 'focusout') {
-        if (windowBlurred || !R.apply(nativeHasFocus, doc, [])) swallow(e);
+        if (windowBlurred || !pageHasFocus()) swallow(e);
         return;
       }
       // Element-level focus/focusin restored when the window regains focus.
@@ -313,8 +334,10 @@
         markerQueued = false;
         R.apply(mapClear, pending, []);
       };
+      // Forget removed iframes, so their windows can be freed.
+      realms = R.apply(arrFilter, realms, [(r) => !r.win.closed]);
       R.apply(arrPush, realms, [{
-        isReallyHidden,
+        win,
         hasPending: () => R.apply(mapSizeGet, pending, []) > 0,
         flush: () => {
           const ts = R.apply(perfNow, realmPerformance, []);
@@ -437,10 +460,10 @@
   let fallbackTimer = 0;
 
   const anyRealmNeedsTicks = () => {
-    if (!enabled) return false;
+    if (!enabled || !isReallyHidden()) return false;
     for (let i = 0; i < realms.length; i++) {
       const r = realms[i];
-      if (r.hasPending() && r.isReallyHidden()) return true;
+      if (r.hasPending()) return true;
     }
     return false;
   };
@@ -450,9 +473,9 @@
       stopTicker();
       return;
     }
-    for (let i = 0; i < realms.length; i++) {
-      const r = realms[i];
-      if (r.hasPending() && r.isReallyHidden()) r.flush();
+    const batch = realms; // a callback may add an iframe and replace `realms`
+    for (let i = 0; i < batch.length; i++) {
+      if (batch[i].hasPending()) batch[i].flush();
     }
   };
 

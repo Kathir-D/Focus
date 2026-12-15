@@ -37,6 +37,26 @@ export const leaveCounts = (counts) => Object.fromEntries(
   Object.entries(counts).filter(([k]) => LEAVE_EVENTS.some((e) => k === e || k === `window.${e}`)),
 );
 
+// Clicks field -> iframe -> field -> iframe and returns the element focus
+// events that the page and the iframe each saw.
+export async function iframeRoundTrip(page) {
+  const main = page.mainFrame();
+  const frame = page.frames().find((f) => f !== main);
+  await main.click('#field');
+  for (const f of [main, frame]) {
+    await f.evaluate(() => {
+      window.seen = [];
+      for (const t of ['focusin', 'focusout']) document.addEventListener(t, () => window.seen.push(t));
+    });
+  }
+  for (const [f, id] of [[frame, '#inner'], [main, '#field'], [frame, '#inner']]) {
+    await f.click(id);
+    await sleep(100);
+  }
+  const seen = (f) => f.evaluate(() => window.seen);
+  return { page: (await seen(main)).slice(0, 2), iframe: await seen(frame) };
+}
+
 // Firefox automation can't open extension pages or reach the background, so
 // tests run a temp copy of dist/firefox with a hook appended to background.js:
 // a tab whose URL hash ends in #focus-on / #focus-off is toggled through the

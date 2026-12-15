@@ -5,7 +5,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import puppeteer from 'puppeteer';
-import { prepareFirefoxExtension, serveFixtures, sleep, leaveCounts } from './helpers.mjs';
+import { prepareFirefoxExtension, serveFixtures, sleep, leaveCounts, iframeRoundTrip } from './helpers.mjs';
 
 const bin = process.env.FIREFOX_BIN;
 const opts = { skip: bin ? false : 'set FIREFOX_BIN to run Firefox tests' };
@@ -98,6 +98,16 @@ test('firefox: with Focus on the page never sees the user leave', opts, async ()
   assert.deepEqual(counts, {});
   assert.deepEqual(hiddenProbe, { hidden: false, visibilityState: 'visible', hasFocus: true });
   assert.ok(rafWhileHidden < 25, `rAF must keep running while hidden (got ${rafWhileHidden} ms)`);
+  await page.close();
+});
+
+test('firefox: focus moving between the page and its own iframe is not hidden', opts, async () => {
+  const page = await browser.newPage();
+  await page.goto(server.url);
+  await activate(page);
+  await setEnabled(page, true);
+  assert.deepEqual(await iframeRoundTrip(page), { page: ['focusout', 'focusin'], iframe: ['focusin', 'focusout', 'focusin'] });
+  await setEnabled(page, false); // an enabled tab in front blocks the next newPage()
   await page.close();
 });
 

@@ -42,7 +42,11 @@ in Chrome and Firefox.
 - Hidden events are hidden from everything in the page, including other
   extensions' content scripts. Firefox's WebDriver BiDi tab switching waits for
   one of these events and hangs on an enabled tab; real tab switching is fine.
-- Cross-origin iframes are covered by their own copy of the content script.
+- Cross-origin iframes are covered by their own copy of the content script. They
+  can't tell a move to the parent page from leaving the tab, so they may miss the
+  focus events when the user comes back.
+- In Firefox, the window `blur` is also hidden when focus moves into one of the
+  page's own iframes.
 - Using this to get around exam proctoring or workplace monitoring may break
   those services' terms.
 

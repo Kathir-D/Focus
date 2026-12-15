@@ -18,6 +18,9 @@
     if (channel || typeof e.detail !== 'string') return;
     channel = e.detail;
     document.removeEventListener('focus-ext:main-ready', onMainReady, true);
+    // Always answer, even before the state is known: the first message makes the
+    // MAIN script stop listening for the handshake.
+    document.dispatchEvent(new CustomEvent(channel, { detail: '' }));
     send();
   };
   document.addEventListener('focus-ext:main-ready', onMainReady, true);
@@ -32,12 +35,18 @@
     }
   });
 
-  Promise.resolve(api.runtime.sendMessage({ type: 'focus:get-state' }))
-    .then((res) => {
-      if (!pushed && res && typeof res.enabled === 'boolean') {
-        state = res.enabled;
-        send();
-      }
-    })
-    .catch(() => {});
+  const requestState = () => {
+    pushed = false;
+    Promise.resolve(api.runtime.sendMessage({ type: 'focus:get-state' }))
+      .then((res) => {
+        if (!pushed && res && typeof res.enabled === 'boolean') {
+          state = res.enabled;
+          send();
+        }
+      })
+      .catch(() => {});
+  };
+  requestState();
+  // A page restored by Back/Forward doesn't reload, and it missed any toggle.
+  window.addEventListener('pageshow', (e) => { if (e.persisted) requestState(); }, true);
 })();

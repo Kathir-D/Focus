@@ -5,7 +5,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import puppeteer from 'puppeteer';
-import { root, serveFixtures, sleep, leaveCounts } from './helpers.mjs';
+import { root, serveFixtures, sleep, leaveCounts, iframeRoundTrip } from './helpers.mjs';
 
 const ext = join(root, 'dist', 'chrome');
 // Playwright is not used because it force-enables focus emulation on every page.
@@ -113,21 +113,10 @@ test('with Focus on the page never sees the user leave', async () => {
   await page.close();
 });
 
-test('focus moving into the page\'s own iframe and back is not hidden', async () => {
+test('focus moving between the page and its own iframe is not hidden', async () => {
   const page = await openFixture();
   await setEnabled(page, true);
-  await page.click('#field');
-  await page.evaluate(() => { window.counts = {}; });
-  const frame = page.frames().find((f) => f !== page.mainFrame());
-  await frame.click('#inner');
-  await sleep(100);
-  const afterLeave = await page.evaluate(() => ({ ...window.counts }));
-  await page.click('#field');
-  await sleep(100);
-  const afterBack = await page.evaluate(() => window.counts);
-  console.log('iframe focus counts', afterLeave, afterBack);
-  assert.equal(afterLeave.focusout, 1, 'input blur when clicking into the iframe');
-  assert.equal(afterBack.focusin, 1, 'input focus when clicking back');
+  assert.deepEqual(await iframeRoundTrip(page), { page: ['focusout', 'focusin'], iframe: ['focusin', 'focusout', 'focusin'] });
   await page.close();
 });
 
