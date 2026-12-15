@@ -18,5 +18,5 @@ jobs:
         run: npx puppeteer browsers install chrome
       - name: Install Firefox
         run: echo "FIREFOX_BIN=$(npx @puppeteer/browsers install firefox@stable --path ~/.cache/ff | awk '{print $2}')" >> "$GITHUB_ENV"
-      - name: End-to-end tests (headful under Xvfb)
-        run: xvfb-run --auto-servernum npm test
+      - name: End-to-end tests
+        run: npm test

@@ -36,6 +36,9 @@ in Chrome and Firefox.
 
 - The browser still throttles `setTimeout`/`setInterval` in background tabs, and
   may freeze or discard them. Only `requestAnimationFrame` is kept running.
+- The on/off state reaches a page just after it starts to load. If an enabled tab
+  loads or reloads while it's hidden, the page's first scripts can briefly see
+  the real state.
 - Hidden events are hidden from everything in the page, including other
   extensions' content scripts. Firefox's WebDriver BiDi tab switching waits for
   one of these events and hangs on an enabled tab; real tab switching is fine.
@@ -51,7 +54,7 @@ Requires Node 20+. Firefox 140+ and Chrome 111+ are supported.
 npm install
 npm run build          # dist/chrome and dist/firefox
 npm run lint           # web-ext lint on the Firefox build
-npm test               # headful end-to-end tests (Chrome; Firefox if FIREFOX_BIN is set)
+npm test               # end-to-end tests (Chrome; Firefox if FIREFOX_BIN is set)
 npm run test:live      # against webbrowsertools.com (network)
 npm run package        # zips in dist/artifacts
 ```
@@ -60,7 +63,8 @@ Load unpacked: in Chrome open `chrome://extensions`, turn on Developer mode and
 load `dist/chrome`. In Firefox open `about:debugging#/runtime/this-firefox` and
 load `dist/firefox/manifest.json`.
 
-For Firefox tests, install a Firefox build and point `FIREFOX_BIN` at it:
+Tests run headless. Set `HEADED=1` to watch them; keep the screen unlocked,
+because a locked screen hides every window. For Firefox tests, install a Firefox build and point `FIREFOX_BIN` at it:
 
 ```sh
 npx @puppeteer/browsers install firefox@stable

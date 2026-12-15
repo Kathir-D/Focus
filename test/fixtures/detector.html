@@ -63,6 +63,13 @@ window.runDetector = function (expectSpoof) {
     } catch (e) {
       if (/(chrome|moz)-extension:/.test(String(e.stack))) codes.push('stack.leak.hidden');
     }
+    // The extension's handshake must not answer the page.
+    let answered = false;
+    const spy = () => { answered = true; };
+    document.addEventListener('focus-ext:main-ready', spy);
+    document.dispatchEvent(new CustomEvent('focus-ext:bridge-ready'));
+    document.removeEventListener('focus-ext:main-ready', spy);
+    if (answered) codes.push('handshake.leak');
     if (Object.getOwnPropertyNames(window).some((n) => /focus-ext|^focus-/.test(n))) codes.push('global.leak');
     // innerHTML-created iframe realm must be patched too.
     const holder = document.createElement('div');
@@ -112,6 +119,7 @@ window.probe = () => ({
 </head>
 <body>
 <input id="field" autofocus>
+<iframe id="frame" srcdoc="<input id=inner>"></iframe>
 <p>Focus extension test fixture.</p>
 </body>
 </html>

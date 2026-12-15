@@ -20,7 +20,7 @@ let extDir;
 let toggle;
 let activate;
 if (which === 'chrome') {
-  browser = await puppeteer.launch({ headless: false, pipe: true, enableExtensions: [join(root, 'dist', 'chrome')] });
+  browser = await puppeteer.launch({ headless: !process.env.HEADED, pipe: true, enableExtensions: [join(root, 'dist', 'chrome')] });
   const t = await browser.waitForTarget((x) => x.type() === 'service_worker' && x.url().endsWith('/background.js'));
   const sw = await t.worker();
   toggle = async (page, on) => {
@@ -32,7 +32,7 @@ if (which === 'chrome') {
   activate = async (page) => page.bringToFront();
 } else {
   extDir = prepareFirefoxExtension();
-  browser = await puppeteer.launch({ browser: 'firefox', headless: false, executablePath: process.env.FIREFOX_BIN });
+  browser = await puppeteer.launch({ browser: 'firefox', headless: !process.env.HEADED, executablePath: process.env.FIREFOX_BIN });
   await browser.installExtension(extDir);
   toggle = async (page, on) => page.evaluate((h) => { location.hash = h; }, on ? 'focus-on' : 'focus-off');
   let n = 0;
@@ -42,6 +42,9 @@ if (which === 'chrome') {
 async function run(enabled) {
   const other = await browser.newPage();
   const win = await browser.newPage({ type: 'window' });
+  // The Firefox test hook can't see about:blank URLs.
+  await other.goto('https://example.com/');
+  await win.goto('https://example.com/');
   const page = await browser.newPage();
   await page.goto(URL_, { waitUntil: 'load' });
   await activate(page);

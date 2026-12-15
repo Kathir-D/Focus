@@ -1,22 +1,17 @@
 // Focus — background (Chrome service worker / Firefox event page).
 // Tracks which tabs are enabled, toggles on toolbar click, shows a per-tab badge.
 const api = globalThis.browser ?? globalThis.chrome;
-const KEY = 'enabledTabs';
-
-async function getEnabled() {
-  const data = await api.storage.session.get(KEY);
-  return data[KEY] || {};
-}
+// One storage key per tab, so concurrent updates to different tabs can't race.
+const key = (tabId) => `tab:${tabId}`;
 
 async function isEnabled(tabId) {
-  return !!(await getEnabled())[tabId];
+  const k = key(tabId);
+  return !!(await api.storage.session.get(k))[k];
 }
 
 async function setEnabled(tabId, on) {
-  const tabs = await getEnabled();
-  if (on) tabs[tabId] = true;
-  else delete tabs[tabId];
-  await api.storage.session.set({ [KEY]: tabs });
+  if (on) await api.storage.session.set({ [key(tabId)]: true });
+  else await api.storage.session.remove(key(tabId));
 }
 
 async function renderBadge(tabId, on) {

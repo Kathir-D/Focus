@@ -8,15 +8,14 @@ import puppeteer from 'puppeteer';
 import { root, serveFixtures, sleep, leaveCounts } from './helpers.mjs';
 
 const ext = join(root, 'dist', 'chrome');
-// Headful: headless Chrome never hides background tabs. Playwright is not
-// used because it force-enables focus emulation on every page.
+// Playwright is not used because it force-enables focus emulation on every page.
 let server;
 let browser;
 let sw;
 
 before(async () => {
   server = await serveFixtures();
-  browser = await puppeteer.launch({ headless: false, pipe: true, enableExtensions: [ext] });
+  browser = await puppeteer.launch({ headless: !process.env.HEADED, pipe: true, enableExtensions: [ext] });
   const target = await browser.waitForTarget(
     (t) => t.type() === 'service_worker' && t.url().endsWith('/background.js'),
   );
@@ -27,6 +26,15 @@ after(async () => {
   await browser?.close();
   server?.close();
 });
+
+// Every page gets its own URL, because setEnabled finds the tab by URL.
+let seq = 0;
+async function openFixture() {
+  const page = await browser.newPage();
+  await page.goto(`${server.url}?${++seq}`);
+  await page.bringToFront();
+  return page;
+}
 
 async function setEnabled(page, on) {
   // Drive the real toggle path in the background worker.
@@ -52,12 +60,9 @@ async function leaveAndReturn(page) {
   await page.bringToFront();
   await sleep(300);
   // 2. Switch to another browser window and back.
-  const other2 = await (async () => {
-    const t = await browser.target().createCDPSession();
-    const { targetId } = await t.send('Target.createTarget', { url: 'about:blank', newWindow: true });
-    const target = await browser.waitForTarget((x) => x._targetId === targetId || x.targetId?.() === targetId);
-    return target.page();
-  })();
+  const t = await browser.target().createCDPSession();
+  await t.send('Target.createTarget', { url: 'about:blank#other-window', newWindow: true });
+  const other2 = await (await browser.waitForTarget((x) => x.url() === 'about:blank#other-window')).page();
   await other2.bringToFront();
   await sleep(800);
   await other2.close();
@@ -75,9 +80,7 @@ async function leaveAndReturn(page) {
 }
 
 test('baseline: with Focus off the page sees the user leave', async () => {
-  const page = await browser.newPage();
-  await page.goto(server.url);
-  await page.bringToFront();
+  const page = await openFixture();
   await page.focus('#field');
   await page.evaluate(() => { window.counts = {}; });
   const { hiddenProbe } = await leaveAndReturn(page);
@@ -89,9 +92,7 @@ test('baseline: with Focus off the page sees the user leave', async () => {
 });
 
 test('with Focus on the page never sees the user leave', async () => {
-  const page = await browser.newPage();
-  await page.goto(server.url);
-  await page.bringToFront();
+  const page = await openFixture();
   await setEnabled(page, true);
   await page.focus('#field');
   await page.evaluate(() => { window.counts = {}; window.frames_ = []; });
@@ -102,6 +103,9 @@ test('with Focus on the page never sees the user leave', async () => {
   assert.deepEqual(hiddenProbe, { hidden: false, visibilityState: 'visible', hasFocus: true });
   assert.ok(rafWhileHidden < 25, `rAF must keep running while hidden (got ${rafWhileHidden} ms)`);
   // Element focus inside the page still works normally.
+  // Let the OS window-focus event land before focusing inside the page.
+  await page.waitForFunction(() => Object.getOwnPropertyDescriptor(Document.prototype, 'hasFocus').value.call(document));
+  await sleep(500);
   await page.evaluate(() => { window.counts = {}; document.body.insertAdjacentHTML('beforeend', '<input id="b">'); });
   await page.focus('#b');
   const inPage = await page.evaluate(() => window.counts);
@@ -109,10 +113,40 @@ test('with Focus on the page never sees the user leave', async () => {
   await page.close();
 });
 
+test('focus moving into the page\'s own iframe and back is not hidden', async () => {
+  const page = await openFixture();
+  await setEnabled(page, true);
+  await page.click('#field');
+  await page.evaluate(() => { window.counts = {}; });
+  const frame = page.frames().find((f) => f !== page.mainFrame());
+  await frame.click('#inner');
+  await sleep(100);
+  const afterLeave = await page.evaluate(() => ({ ...window.counts }));
+  await page.click('#field');
+  await sleep(100);
+  const afterBack = await page.evaluate(() => window.counts);
+  console.log('iframe focus counts', afterLeave, afterBack);
+  assert.equal(afterLeave.focusout, 1, 'input blur when clicking into the iframe');
+  assert.equal(afterBack.focusin, 1, 'input focus when clicking back');
+  await page.close();
+});
+
+test('an animation frame requested before Focus turns on still runs while hidden', async () => {
+  const page = await openFixture();
+  const other = await browser.newPage();
+  await other.bringToFront();
+  await sleep(300);
+  await page.evaluate(() => { window.frames_ = []; });
+  await setEnabled(page, true);
+  await sleep(500);
+  const ms = await page.evaluate(() => window.rafMs());
+  assert.ok(ms < 25, `rAF must resume in a hidden tab (got ${ms} ms)`);
+  await other.close();
+  await page.close();
+});
+
 test('detector finds no tampering, enabled or not', async () => {
-  const page = await browser.newPage();
-  await page.goto(server.url);
-  await page.bringToFront();
+  const page = await openFixture();
   assert.deepEqual(await page.evaluate(() => window.runDetector(false)), [], 'off');
   await setEnabled(page, true);
   assert.deepEqual(await page.evaluate(() => window.runDetector(true)), [], 'on');
@@ -120,9 +154,7 @@ test('detector finds no tampering, enabled or not', async () => {
 });
 
 test('toggle off restores real behaviour and state survives reload', async () => {
-  const page = await browser.newPage();
-  await page.goto(server.url);
-  await page.bringToFront();
+  const page = await openFixture();
   await setEnabled(page, true);
   await page.reload();
   await sleep(200);

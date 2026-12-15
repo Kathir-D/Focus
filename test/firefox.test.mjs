@@ -17,7 +17,7 @@ before(async () => {
   if (!bin) return;
   extDir = prepareFirefoxExtension();
   server = await serveFixtures();
-  browser = await puppeteer.launch({ browser: 'firefox', headless: false, executablePath: bin });
+  browser = await puppeteer.launch({ browser: 'firefox', headless: !process.env.HEADED, executablePath: bin });
   await browser.installExtension(extDir);
 });
 
@@ -42,9 +42,12 @@ async function activate(page) {
   await sleep(150);
 }
 
+// The hook can't see about:blank URLs, so the other tabs load the fixture too.
 async function openOthers() {
   const other = await browser.newPage();
+  await other.goto(server.url);
   const win = await browser.newPage({ type: 'window' });
+  await win.goto(server.url);
   return { other, win };
 }
 
@@ -112,6 +115,7 @@ test('firefox: toggle off restores real behaviour', opts, async () => {
   const page = await browser.newPage();
   await page.goto(server.url);
   const other = await browser.newPage();
+  await other.goto(server.url);
   await activate(page);
   await setEnabled(page, true);
   await activate(other);

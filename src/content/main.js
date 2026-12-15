@@ -25,6 +25,9 @@
   const MapCtor = Map;
   const mapSet = Map.prototype.set;
   const mapDelete = Map.prototype.delete;
+  const mapClear = Map.prototype.clear;
+  const mapGet = Map.prototype.get;
+  const mapHas = Map.prototype.has;
   const mapForEach = Map.prototype.forEach;
   const mapSizeGet = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
   const WorkerCtor = typeof Worker === 'function' ? Worker : null;
@@ -35,12 +38,12 @@
   const mathRandom = Math.random;
   const numToString = Number.prototype.toString;
   const perfNow = Performance.prototype.now;
-  const topPerformance = top.performance;
   const topSetTimeout = top.setTimeout;
   const topClearTimeout = top.clearTimeout;
 
   const fakes = new WeakMapCtor(); // fake function -> native-looking source
   const patchedRealms = new WeakSetCtor();
+  const crossOriginRealms = new WeakSetCtor();
   const realms = []; // per-realm state for the rAF ticker
   let enabled = false;
 
@@ -125,11 +128,13 @@
   // ---- Per-realm patching ---------------------------------------------------
   const patchRealm = (win) => {
     let D;
+    if (R.apply(wsHas, patchedRealms, [win]) || R.apply(wsHas, crossOriginRealms, [win])) return;
     try {
       // Throws for cross-origin realms; those get their own content script.
       D = win.Document;
-      if (!D || R.apply(wsHas, patchedRealms, [win])) return;
+      if (!D) return;
     } catch (_) {
+      R.apply(wsAdd, crossOriginRealms, [win]);
       return;
     }
     R.apply(wsAdd, patchedRealms, [win]);
@@ -245,11 +250,17 @@
       } catch (_) { /* ignore */ }
 
       if (type === 'blur' && isWindowLevel) {
+        // Focus moving into one of the page's own iframes keeps the document
+        // focused; that isn't leaving, so the page sees it as usual.
+        if (R.apply(nativeHasFocus, doc, [])) return;
         windowBlurred = true;
         if (enabled) swallow(e);
         return;
       }
       if (type === 'focus' && isWindowLevel) {
+        // Back from the page's own iframe. Firefox sends this event to the
+        // document and then to the window, so `restoring` covers the second.
+        if (!windowBlurred && !restoring) return;
         windowBlurred = false;
         restoring = true;
         R.apply(topClearTimeout, top, [restoreTimer]);
@@ -282,71 +293,71 @@
     listenAll(POINTER_EVENTS, onPointer);
 
     // -- requestAnimationFrame shim -------------------------------------------
-    // Browsers stop rAF in hidden tabs. While enabled and really hidden we
-    // drive queued callbacks from an unthrottled tick source instead.
+    // Browsers stop rAF in hidden tabs. The page's own callback always goes to
+    // the native function, and `pending` records it by native id. If the tab is
+    // enabled and really hidden, the ticker cancels the native request and runs
+    // the callback. Recording starts before the tab is enabled, so a frame that
+    // is already waiting when Focus turns on isn't lost.
     const nativeRAF = win.requestAnimationFrame;
     const nativeCAF = win.cancelAnimationFrame;
-    if (typeof nativeRAF === 'function' && typeof nativeCAF === 'function') {
-      const realm = {
-        queue: new MapCtor(),
-        nextId: 0,
-        nativeScheduled: false,
+    const reportError = typeof win.reportError === 'function' ? win.reportError : null;
+    const realmPerformance = win.performance;
+    const rafDesc = ObjectGetOwnPropertyDescriptor(win, 'requestAnimationFrame');
+    const cafDesc = ObjectGetOwnPropertyDescriptor(win, 'cancelAnimationFrame');
+    if (typeof nativeRAF === 'function' && typeof nativeCAF === 'function' && rafDesc && cafDesc) {
+      const pending = new MapCtor();
+      // A native frame runs everything requested before it. This marker is
+      // requested ahead of those callbacks, so it empties `pending` first.
+      let markerQueued = false;
+      const marker = () => {
+        markerQueued = false;
+        R.apply(mapClear, pending, []);
+      };
+      R.apply(arrPush, realms, [{
         isReallyHidden,
-        flush: null,
-      };
-      const flush = (ts) => {
-        if (R.apply(mapSizeGet, realm.queue, []) === 0) return;
-        const batch = realm.queue;
-        realm.queue = new MapCtor();
-        R.apply(mapForEach, batch, [(cb) => {
-          try {
-            R.apply(cb, win, [ts]);
-          } catch (err) {
-            // Report like the browser would, without breaking the batch.
-            R.apply(topSetTimeout, top, [() => { throw err; }, 0]);
-          }
-        }]);
-      };
-      realm.flush = flush;
-      const onNativeFrame = (ts) => {
-        realm.nativeScheduled = false;
-        flush(ts);
-      };
-      const scheduleNative = () => {
-        if (realm.nativeScheduled) return;
-        realm.nativeScheduled = true;
-        R.apply(nativeRAF, win, [onNativeFrame]);
-      };
-      realm.scheduleNative = scheduleNative;
-
-      const rafDesc = ObjectGetOwnPropertyDescriptor(win, 'requestAnimationFrame');
-      const cafDesc = ObjectGetOwnPropertyDescriptor(win, 'cancelAnimationFrame');
-      if (rafDesc && cafDesc) {
-        ObjectDefineProperty(win, 'requestAnimationFrame', {
-          ...rafDesc,
-          value: makeMethod('requestAnimationFrame', 1, (self, args) => {
-            const cb = args[0];
-            if (typeof cb !== 'function') {
-              // Let the native throw its own TypeError.
-              return R.apply(nativeRAF, win, args);
+        hasPending: () => R.apply(mapSizeGet, pending, []) > 0,
+        flush: () => {
+          const ts = R.apply(perfNow, realmPerformance, []);
+          const ids = [];
+          R.apply(mapForEach, pending, [(cb, id) => { R.apply(arrPush, ids, [id]); }]);
+          for (let i = 0; i < ids.length; i++) {
+            // A callback may cancel another one due in the same frame.
+            if (!R.apply(mapHas, pending, [ids[i]])) continue;
+            const cb = R.apply(mapGet, pending, [ids[i]]);
+            R.apply(mapDelete, pending, [ids[i]]);
+            R.apply(nativeCAF, win, [ids[i]]);
+            try {
+              R.apply(cb, undefined, [ts]);
+            } catch (err) {
+              if (reportError) R.apply(reportError, win, [err]);
+              else R.apply(topSetTimeout, top, [() => { throw err; }, 0]);
             }
-            const id = ++realm.nextId;
-            R.apply(mapSet, realm.queue, [id, cb]);
-            scheduleNative();
-            kickTicker();
-            return id;
-          }),
-        });
-        ObjectDefineProperty(win, 'cancelAnimationFrame', {
-          ...cafDesc,
-          value: makeMethod('cancelAnimationFrame', 1, (self, args) => {
-            if (args.length < 1) return R.apply(nativeCAF, win, args);
-            R.apply(mapDelete, realm.queue, [+args[0]]);
-            return undefined;
-          }),
-        });
-        R.apply(arrPush, realms, [realm]);
-      }
+          }
+        },
+      }]);
+
+      ObjectDefineProperty(win, 'requestAnimationFrame', {
+        ...rafDesc,
+        value: makeMethod('requestAnimationFrame', 1, (self, args) => {
+          const cb = args[0];
+          if (typeof cb !== 'function') return R.apply(nativeRAF, win, args);
+          if (!markerQueued) {
+            markerQueued = true;
+            R.apply(nativeRAF, win, [marker]);
+          }
+          const id = R.apply(nativeRAF, win, args);
+          R.apply(mapSet, pending, [id, cb]);
+          kickTicker();
+          return id;
+        }),
+      });
+      ObjectDefineProperty(win, 'cancelAnimationFrame', {
+        ...cafDesc,
+        value: makeMethod('cancelAnimationFrame', 1, (self, args) => {
+          if (args.length > 0) R.apply(mapDelete, pending, [+args[0]]);
+          return R.apply(nativeCAF, win, args);
+        }),
+      });
     }
 
     // -- Child realms (same-origin iframes) -----------------------------------
@@ -429,7 +440,7 @@
     if (!enabled) return false;
     for (let i = 0; i < realms.length; i++) {
       const r = realms[i];
-      if (R.apply(mapSizeGet, r.queue, []) > 0 && r.isReallyHidden()) return true;
+      if (r.hasPending() && r.isReallyHidden()) return true;
     }
     return false;
   };
@@ -439,10 +450,9 @@
       stopTicker();
       return;
     }
-    const ts = R.apply(perfNow, topPerformance, []);
     for (let i = 0; i < realms.length; i++) {
       const r = realms[i];
-      if (R.apply(mapSizeGet, r.queue, []) > 0 && r.isReallyHidden()) r.flush(ts);
+      if (r.hasPending() && r.isReallyHidden()) r.flush();
     }
   };
 
@@ -512,6 +522,8 @@
   }
 
   const onState = (e) => {
+    // Handshake done: stop answering, so the page can't learn the channel.
+    R.apply(removeEL, docRef, ['focus-ext:bridge-ready', onBridgeReady, true]);
     const d = R.apply(detailGet, e, []);
     if (d === 'on') enabled = true;
     else if (d === 'off') {

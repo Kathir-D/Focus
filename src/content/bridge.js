@@ -6,6 +6,7 @@
   const api = globalThis.browser ?? globalThis.chrome;
   let channel = null;
   let state = null;
+  let pushed = false; // a live toggle beats a slower initial state reply
 
   const send = () => {
     if (channel && state !== null) {
@@ -25,6 +26,7 @@
 
   api.runtime.onMessage.addListener((msg) => {
     if (msg && msg.type === 'focus:state') {
+      pushed = true;
       state = !!msg.enabled;
       send();
     }
@@ -32,7 +34,7 @@
 
   Promise.resolve(api.runtime.sendMessage({ type: 'focus:get-state' }))
     .then((res) => {
-      if (res && typeof res.enabled === 'boolean') {
+      if (!pushed && res && typeof res.enabled === 'boolean') {
         state = res.enabled;
         send();
       }
