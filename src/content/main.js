@@ -267,15 +267,17 @@
       if (type === 'blur' && isWindowLevel) {
         // Focus moving between the page and its own iframes isn't leaving, so
         // the page sees it as usual.
-        if (pageHasFocus()) return;
-        windowBlurred = true;
+        // Nor is a blur hidden while the tab is off: the page saw it, so it must
+        // also see the focus that follows.
+        windowBlurred = enabled && !pageHasFocus();
+        if (!windowBlurred) return;
         // Firefox reports no focus at all until the move is complete. Check
         // again after it, so at least the return is seen.
         R.apply(topClearTimeout, top, [blurTimer]);
         blurTimer = R.apply(topSetTimeout, top, [() => {
           if (pageHasFocus()) windowBlurred = false;
         }, 0]);
-        if (enabled) swallow(e);
+        swallow(e);
         return;
       }
       if (type === 'focus' && isWindowLevel) {

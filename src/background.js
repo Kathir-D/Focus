@@ -28,6 +28,16 @@ async function renderBadge(tabId, on) {
   }
 }
 
+async function renderNotRunning(tabId) {
+  try {
+    await api.action.setBadgeText({ tabId, text: '!' });
+    await api.action.setBadgeBackgroundColor({ tabId, color: '#b35900' });
+    await api.action.setTitle({ tabId, title: 'Focus is not running here yet — reload this page to start it' });
+  } catch (_) {
+    // Tab closed in the meantime.
+  }
+}
+
 async function toggle(tab) {
   if (!tab || tab.id === undefined || tab.id < 0) return;
   const on = !(await isEnabled(tab.id));
@@ -37,7 +47,9 @@ async function toggle(tab) {
     // Reaches every frame of the tab that has the bridge loaded.
     await api.tabs.sendMessage(tab.id, { type: 'focus:state', enabled: on });
   } catch (_) {
-    // No content script in this tab (e.g. browser pages).
+    // No content script: a browser page, or a tab that Chrome already had open
+    // when the extension was installed or updated.
+    if (on) await renderNotRunning(tab.id);
   }
 }
 
@@ -50,15 +62,14 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ enabled: false });
       return false;
     }
-    isEnabled(tabId).then((enabled) => sendResponse({ enabled }));
+    isEnabled(tabId).then((enabled) => {
+      sendResponse({ enabled });
+      // Navigation resets the badge. This message proves the page is covered.
+      if (enabled && sender.frameId === 0) renderBadge(tabId, true);
+    });
     return true; // async response
   }
   return false;
-});
-
-// Tab-specific badges can reset on navigation; re-apply them.
-api.tabs.onUpdated.addListener(async (tabId, info) => {
-  if (info.status === 'loading' && (await isEnabled(tabId))) renderBadge(tabId, true);
 });
 
 api.tabs.onRemoved.addListener((tabId) => {

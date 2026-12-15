@@ -7,7 +7,8 @@ works one tab at a time.
 ## Use
 
 Click the toolbar button, or press <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>,
-on the tab you want to keep active. An **ON** badge marks enabled tabs. The
+on the tab you want to keep active. An **ON** badge marks enabled tabs. A
+**!** badge means the tab was open before Focus was installed: reload it once. The
 setting lasts through reloads and navigation in that tab until you turn it off
 or close the tab.
 
