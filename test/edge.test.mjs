@@ -118,8 +118,13 @@ for (const [name, driver] of Object.entries(drivers)) {
       const rates = await page.evaluate(async () => {
         const fresh = document.createElement('iframe');
         document.body.append(fresh);
+        // Two Focus scripts can reach this one: the page's and the frame's.
+        const byFrame = frames[0].document.createElement('iframe');
+        document.body.append(byFrame);
+        const reached = Object.getOwnPropertyDescriptor(frames[0].HTMLIFrameElement.prototype, 'contentWindow').get.call(byFrame);
+        if (reached !== byFrame.contentWindow) throw new Error('not the same window');
         const out = {
-          page: await fps(), 'own URL': await fps(frames[0]), empty: await fps(frames[1]), inserted: await fps(fresh.contentWindow),
+          page: await fps(), 'added by another frame': await fps(byFrame.contentWindow), 'own URL': await fps(frames[0]), empty: await fps(frames[1]), inserted: await fps(fresh.contentWindow),
         };
         if (window.webkitRequestAnimationFrame) out.prefixed = await fps(window, 'webkitRequestAnimationFrame');
         return out;
@@ -154,6 +159,12 @@ for (const [name, driver] of Object.entries(drivers)) {
 
     test('a busy page does not collect a backlog of frames', async () => {
       const page = await openHidden();
+      // A callback that can't be called must not stop the others.
+      await page.evaluate(() => {
+        const { proxy, revoke } = Proxy.revocable(() => {}, {});
+        revoke();
+        requestAnimationFrame(proxy);
+      });
       const extra = await page.evaluate(() => new Promise((resolve) => {
         const start = performance.now();
         let n = 0;
@@ -167,7 +178,7 @@ for (const [name, driver] of Object.entries(drivers)) {
         };
         requestAnimationFrame(loop);
       }));
-      assert.ok(extra < 70, `${extra} fps after the busy time`);
+      assert.ok(steady(extra), `${extra} fps after the busy time`);
       await page.close();
     });
 
@@ -388,6 +399,38 @@ for (const [name, driver] of Object.entries(drivers)) {
 
     if (name === 'chrome') {
       const inBackground = (page, fn) => driver.sw.evaluate(`(async () => { const [tab] = await chrome.tabs.query({ url: ${JSON.stringify(page.url())} }); return (${fn})(tab); })()`);
+
+      test('a busy tab does not block the button for another tab', async () => {
+        const busy = await openPage();
+        const page = await openPage();
+        await busy.evaluate(() => { setTimeout(() => { const end = Date.now() + 4000; while (Date.now() < end); }, 0); });
+        await sleep(100);
+        const waited = await driver.sw.evaluate(async (urls) => {
+          const [[a], [b]] = await Promise.all(urls.map((url) => chrome.tabs.query({ url })));
+          toggle(a);
+          const start = performance.now();
+          await toggle(b);
+          return performance.now() - start;
+        }, [busy.url(), page.url()]);
+        assert.ok(waited < 2000, `waited ${waited} ms`);
+        await page.close();
+        await busy.close();
+      });
+
+      test('animation runs after Back from the cache', async () => {
+        const page = await openHidden();
+        assert.ok(steady(await page.evaluate(() => fps())), 'before');
+        await driver.activate(page);
+        await page.evaluate((url) => { window.sameDocument = true; setTimeout(() => { location.href = url; }, 20); }, `/detector.html?${++seq}`);
+        await sleep(800);
+        await page.evaluate(() => { setTimeout(() => history.back(), 20); });
+        await sleep(800);
+        assert.equal(await page.evaluate(() => window.sameDocument), true, 'the page came back from the cache');
+        await hide();
+        const rate = await page.evaluate(() => fps());
+        assert.ok(steady(rate), `${rate} fps`);
+        await page.close();
+      });
 
       test('quick clicks are handled one after the other', async () => {
         const page = await openPage();

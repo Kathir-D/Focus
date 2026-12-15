@@ -38,20 +38,28 @@ async function renderNotRunning(tabId) {
   }
 }
 
-// Two quick clicks must turn the tab on and off again, so toggles wait in line.
-let queue = Promise.resolve();
-function toggle(tab) {
-  queue = queue.then(() => toggleNow(tab)).catch(() => {});
-  return queue;
+// Two quick clicks must turn the tab on and off again, so the changes of one tab
+// wait in line. Telling the page doesn't, because a busy page answers late.
+const queues = new Map(); // tab id -> last change
+async function toggle(tab) {
+  if (!tab || tab.id === undefined || tab.id < 0) return;
+  const change = (queues.get(tab.id) ?? Promise.resolve()).then(() => flip(tab));
+  const settled = change.catch(() => {});
+  queues.set(tab.id, settled);
+  settled.then(() => { if (queues.get(tab.id) === settled) queues.delete(tab.id); });
+  await tellPage(tab, await change);
 }
 
-async function toggleNow(tab) {
-  if (!tab || tab.id === undefined || tab.id < 0) return;
+async function flip(tab) {
   const on = !(await isEnabled(tab.id));
   await setEnabled(tab.id, on);
   await renderBadge(tab.id, on);
   // Ask the browser not to unload the tab to save memory.
   Promise.resolve(api.tabs.update(tab.id, { autoDiscardable: !on })).catch(() => {});
+  return on;
+}
+
+async function tellPage(tab, on) {
   const msg = { type: 'focus:state', enabled: on };
   // Reaches every frame of the tab that has the bridge loaded.
   api.tabs.sendMessage(tab.id, msg).catch(() => {});
@@ -61,7 +69,7 @@ async function toggleNow(tab) {
   } catch (_) {
     // No content script: a browser page, or a tab that Chrome already had open
     // when the extension was installed or updated.
-    if (on) await renderNotRunning(tab.id);
+    if (on && await isEnabled(tab.id)) await renderNotRunning(tab.id);
   }
 }
 

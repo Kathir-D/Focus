@@ -56,7 +56,7 @@
   let fakes = new WeakMapCtor(); // fake function -> native-looking source
   // Realms are known by their Document constructor. A window object stays the
   // same when an iframe navigates, but the realm behind it changes.
-  const patchedRealms = new WeakSetCtor(); // patched by any Focus script
+  let patchedRealms = new WeakSetCtor(); // patched by any Focus script
   const ownRealms = new WeakSetCtor(); // patched by this one
   const crossOriginRealms = new WeakSetCtor();
   let realms = []; // per-realm state for the rAF ticker
@@ -623,9 +623,9 @@
           if (!cb || !options || options.type !== VISIBILITY) return apply(observeDesc.value, self, args);
           let helper = apply(wmGet, helpers, [self]);
           if (!helper) {
-            helper = new PO((list) => {
+            helper = new PO((list, _, options) => {
               const shown = apply(filterNative, apply(listEntries, list, []), [isShown]);
-              if (!enabled || shown.length > 0) apply(cb, self, [list, self]);
+              if (!enabled || shown.length > 0) apply(cb, self, [list, self, options]);
             });
             apply(wmSet, helpers, [self, helper]);
           }
@@ -815,7 +815,14 @@
     const queue = (fn) => apply(topQueueMicrotask, top, [fn]);
     const step = () => {
       while (next < jobs.length) {
-        const cb = jobs[next++]();
+        let cb = null;
+        try {
+          cb = jobs[next++]();
+        } catch (err) {
+          // A callback that can't be called, e.g. a revoked proxy. The browser
+          // reports the error, and the other callbacks go on.
+          cb = () => { throw err; };
+        }
         if (cb === null) continue;
         queue(cb);
         queue(settle);
@@ -903,12 +910,13 @@
   };
   // ---- Other Focus scripts in the same page ----------------------------------
   // Each frame runs this script, and scripts of same-origin frames can reach
-  // each other's functions. They share one `fakes` map, so a function from one
-  // frame looks native in all of them, and each realm is patched only once.
+  // each other's functions. They share `fakes` and `patchedRealms`, so a function
+  // from one frame looks native in all of them, and each realm is patched once.
   const onJoin = (e) => {
     const request = apply(detailGet, e, []);
     if (request.fakes) return; // answered
     request.fakes = fakes;
+    request.patchedRealms = patchedRealms;
     request.enabled = enabled;
     if (request.win === top) {
       // This script again in the same window: Firefox runs it in open tabs when
@@ -929,7 +937,6 @@
       const listen = apply(wmGet, listeners, [request.win]);
       if (listen) listen();
     }
-    apply(wsAdd, patchedRealms, [request.Document]);
   };
   function listenToFocus() {
     apply(addEL, currentTopDoc(), [nonce, onState, true]);
@@ -967,7 +974,7 @@
     return;
   }
   listenToFocus();
-  if (joined.fakes) fakes = joined.fakes;
+  if (joined.fakes) ({ fakes, patchedRealms } = joined);
   // A new iframe has the tab's state at once, without waiting for the background.
   enabled = joined.enabled;
   if (!joined.covered) patchRealm(top);

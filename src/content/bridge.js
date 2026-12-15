@@ -75,7 +75,14 @@
   };
   requestState();
 
-  const onPageShow = (e) => { if (e.persisted) requestState(); };
+  const onPageShow = (e) => {
+    if (!e.persisted) return;
+    // Chrome closes the port of a page in the Back/Forward cache without telling
+    // us, and messages on it are lost.
+    if (port) port.disconnect();
+    port = null;
+    requestState();
+  };
   const listen = () => {
     // A page restored by Back/Forward doesn't reload, and it missed any toggle.
     window.addEventListener('pageshow', onPageShow, true);

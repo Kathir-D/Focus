@@ -12,7 +12,6 @@ need [Git](https://git-scm.com) and [Node.js](https://nodejs.org) 22 or later.
 ```sh
 git clone https://github.com/Kathir-D/Focus.git
 cd Focus
-npm install
 npm run build
 ```
 
@@ -39,7 +38,8 @@ To try it until Firefox closes:
 3. Select the file `dist/firefox/manifest.json`.
 4. Reload the tabs that were already open.
 
-To keep it, Firefox needs a signed add-on. There are two ways:
+To keep it, Firefox needs a signed add-on. Run `npm install` once, then use one of
+these ways:
 
 - **Any Firefox:** run `npm run package`. Upload the zip from `dist/artifacts`
   (not `focus-chrome.zip`) to [addons.mozilla.org](https://addons.mozilla.org/developers/)
@@ -58,7 +58,6 @@ Private Windows** to **Allow**.
 
 ```sh
 git pull
-npm install
 npm run build
 ```
 
